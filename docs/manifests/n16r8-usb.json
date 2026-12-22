@@ -1,0 +1,16 @@
+{
+  "name": "Gatekeeper S3",
+  "version": "ba79e26-n16r8-usb",
+  "new_install_prompt_erase": true,
+  "builds": [
+    {
+      "chipFamily": "ESP32-S3",
+      "parts": [
+        {
+          "path": "../firmware/n16r8-usb.bin",
+          "offset": 0
+        }
+      ]
+    }
+  ]
+}

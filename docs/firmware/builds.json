@@ -1,0 +1,34 @@
+[
+  {
+    "name": "n16r8-uart",
+    "flash": "16 MB",
+    "partitions": "default_8MB",
+    "cdc": "off (UART bridge)",
+    "sha256": "31041d313a317223244bc7985d032807740ef54574172e18cfe60dd04a724af2",
+    "size": 1318912
+  },
+  {
+    "name": "n16r8-usb",
+    "flash": "16 MB",
+    "partitions": "default_8MB",
+    "cdc": "on (native USB)",
+    "sha256": "f4ba293ceb5669506bdb97568f79ac2c34f4244ed69e15cb01d13aa272e434fe",
+    "size": 1323008
+  },
+  {
+    "name": "n8r8-uart",
+    "flash": "8 MB",
+    "partitions": "min_spiffs",
+    "cdc": "off (UART bridge)",
+    "sha256": "9390b7cd03f3a6bc624cc62b83e472040228c05054e1d3125664f17622f5c358",
+    "size": 1318912
+  },
+  {
+    "name": "n8r8-usb",
+    "flash": "8 MB",
+    "partitions": "min_spiffs",
+    "cdc": "on (native USB)",
+    "sha256": "c7cafe454686eee72f4c34e1fb39e944c951bfe78e21c0a1d76e47f104c5061d",
+    "size": 1323008
+  }
+]

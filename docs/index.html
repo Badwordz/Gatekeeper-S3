@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0b0f17">
+<title>Gatekeeper S3 · Web flasher</title>
+<meta name="description" content="Flash Gatekeeper S3, a secure Wi-Fi NAT router with DNS ad blocking, to an ESP32-S3 straight from your browser.">
+<meta property="og:title" content="Gatekeeper S3 web flasher">
+<meta property="og:description" content="Flash a secure Wi-Fi NAT router with DNS ad blocking to your ESP32-S3 from the browser.">
+<meta property="og:image" content="assets/banner.png">
+<link rel="icon" type="image/svg+xml" href="assets/logo.svg">
+<style>
+:root{--bg:#0b0f17;--card:#131a26;--card2:#182131;--bd:#243049;--tx:#e6edf7;--mut:#8a97ad;--ac:#38bdf8;--ac2:#a78bfa;--ok:#34d399;--wn:#fbbf24;--er:#f87171}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;font:16px/1.6 Inter,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:var(--tx);min-height:100vh;
+background:radial-gradient(1100px 600px at 8% -10%,#16223a 0,transparent 60%),radial-gradient(900px 500px at 100% 0,#241a3d 0,transparent 55%),var(--bg)}
+a{color:var(--ac)}
+.wrap{max-width:900px;margin:0 auto;padding:28px 18px 70px}
+.hero{border:1px solid var(--bd);border-radius:18px;overflow:hidden;box-shadow:0 10px 40px #0008}
+.hero img{display:block;width:100%;height:auto}
+h2{font-size:1.25em;margin:34px 0 10px;display:flex;align-items:center;gap:10px}
+h2 .n{display:inline-grid;place-items:center;width:28px;height:28px;border-radius:50%;background:linear-gradient(135deg,var(--ac),var(--ac2));color:#0b0f17;font-weight:800;font-size:.8em}
+.card{background:linear-gradient(180deg,var(--card2),var(--card));border:1px solid var(--bd);border-radius:14px;padding:18px;box-shadow:0 6px 26px #0006}
+.grid{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
+label{display:block;font-size:.82em;letter-spacing:.08em;text-transform:uppercase;color:var(--mut);font-weight:600;margin-bottom:6px}
+select{width:100%;padding:.65em .8em;background:#0e1522;border:1px solid var(--bd);color:var(--tx);border-radius:9px;font:inherit}
+select:focus{outline:none;border-color:var(--ac);box-shadow:0 0 0 3px #38bdf833}
+.hint{color:var(--mut);font-size:.88em;margin:8px 0 0}
+.flash{text-align:center;padding:26px 18px}
+esp-web-install-button button,.btn{background:linear-gradient(90deg,#0ea5e9,#6366f1);color:#fff;border:0;padding:.85em 1.8em;border-radius:10px;cursor:pointer;font:inherit;font-weight:700;font-size:1.05em;box-shadow:0 6px 22px #0ea5e955}
+esp-web-install-button button:hover,.btn:hover{filter:brightness(1.1)}
+.warn{display:none;border:1px solid var(--wn);background:#2a2208;border-radius:12px;padding:14px 16px;margin:18px 0}
+.ok{color:var(--ok)}
+code,kbd{font:.9em ui-monospace,Consolas,monospace;background:#0e1522;border:1px solid var(--bd);border-radius:6px;padding:1px 6px}
+table{width:100%;border-collapse:collapse;font-size:.92em}
+td,th{padding:7px 6px;text-align:left;border-bottom:1px solid var(--bd);vertical-align:top}
+th{color:var(--mut);font-weight:600}
+ol,ul{padding-left:1.3em}
+li{margin:5px 0}
+.mut{color:var(--mut)}
+footer{margin-top:40px;color:var(--mut);font-size:.88em;text-align:center}
+.pill{display:inline-block;padding:2px 10px;border:1px solid var(--bd);border-radius:99px;font-size:.78em;color:var(--mut)}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<div class="hero"><img src="assets/banner.png" alt="Gatekeeper S3: a secure Wi-Fi NAT router with DNS ad blocking for the ESP32-S3" width="1280" height="640"></div>
+
+<div id="unsupported" class="warn">
+  <b>This browser cannot flash devices.</b> The web flasher needs Web Serial, which is available in
+  desktop <b>Chrome, Edge and Opera</b>. Firefox, Safari and phones are not supported. Alternatively, build the sketch
+  yourself with the Arduino IDE, see the <a href="https://github.com/Badwordz/Gatekeeper-S3#setup">setup guide</a>.
+</div>
+
+<h2><span class="n">1</span> Choose your board</h2>
+<div class="grid">
+  <div class="card">
+    <label for="flash">Flash size</label>
+    <select id="flash">
+      <option value="n16r8">16 MB (ESP32-S3 N16R8)</option>
+      <option value="n8r8">8 MB (ESP32-S3 N8R8)</option>
+    </select>
+    <p class="hint">Printed on the metal shield of the module. The ad-blocker stores its encrypted blocklist in the flash that is left over, so pick the size that matches your chip.</p>
+  </div>
+  <div class="card">
+    <label for="port">USB port you plug in</label>
+    <select id="port">
+      <option value="uart">UART / serial port (CH340, CH343, CP210x)</option>
+      <option value="usb">Native USB port (labelled USB, D+/D-)</option>
+    </select>
+    <p class="hint">Decides where the Serial output appears, so you can read the first-boot passwords. On a DevKitC-1 the port marked <i>UART</i> is the first option, the one marked <i>USB</i> is the second.</p>
+  </div>
+</div>
+<p class="hint">Needs <b>OPI PSRAM</b> (N8R8 and N16R8 modules). Boards with quad PSRAM (R2) or no PSRAM need a self-built version, see the README.</p>
+
+<h2><span class="n">2</span> Flash</h2>
+<div class="card flash">
+  <esp-web-install-button id="installer" manifest="manifests/n16r8-uart.json">
+    <button slot="activate">Connect &amp; install Gatekeeper S3</button>
+    <span slot="unsupported" class="mut">Your browser does not support Web Serial.</span>
+    <span slot="not-allowed" class="mut">The flasher needs HTTPS (or localhost).</span>
+  </esp-web-install-button>
+  <p class="hint" id="selected">Selected build: <code id="buildname">n16r8-uart</code></p>
+  <p class="hint">Tick <b>Erase device</b> in the dialog for a clean first install. This deletes everything on the board, including saved settings and blocklist.</p>
+</div>
+
+<h2><span class="n">3</span> First start</h2>
+<div class="card">
+  <ol>
+    <li>After flashing, press <b>Logs &amp; Console</b> in the dialog and reset the board. The router prints its <b>Wi-Fi name</b>, <b>Wi-Fi password</b> and <b>admin password</b>. They repeat every 10 seconds for 10 minutes, or until the first login.</li>
+    <li>Join the new network (<code>Gatekeeper-xxxx</code>) and open <a href="http://gatekeeper.local">http://gatekeeper.local</a> or <code>http://192.168.4.1</code>.</li>
+    <li>Log in, set your upstream Wi-Fi under <i>Settings</i> and save. The router reboots and connects.</li>
+    <li>Optional: switch on the ad blocker and load a blocklist under <i>Security</i>.</li>
+  </ol>
+  <p class="hint">Lost the password? Open the serial console and type <code>newpass</code>, or <code>wifi</code> to show the Wi-Fi details again. Hold <kbd>BOOT</kbd> for 5 seconds while running to factory reset.</p>
+</div>
+
+<h2>Builds</h2>
+<div class="card">
+  <p class="mut" style="margin-top:0">All builds come from the same unmodified sketch, <code>esp32s3_secure_router.ino</code> at commit <code>ba79e26</code>, compiled with arduino-esp32 core <b>3.3.12</b>. Verify a download with <code>sha256sum</code>.</p>
+  <table>
+    <thead><tr><th>Build</th><th>Flash</th><th>Partitions</th><th>USB CDC on boot</th><th>SHA-256 (first 16)</th></tr></thead>
+    <tbody id="builds"></tbody>
+  </table>
+  <p class="hint">Common settings: ESP32S3 Dev Module, OPI PSRAM, QIO 80 MHz flash. Complete checksums are in <a href="firmware/SHA256SUMS">firmware/SHA256SUMS</a>.</p>
+</div>
+
+<footer>
+  <span class="pill">Hobby project, use at your own risk</span><br><br>
+  <a href="https://github.com/Badwordz/Gatekeeper-S3">Source on GitHub</a> ·
+  MIT licence · Flashing is done by <a href="https://esphome.github.io/esp-web-tools/">ESP Web Tools</a> (Apache-2.0), hosted on this page. Banner render uses the ESP32-S3-WROOM-1 model from the <a href="https://github.com/espressif/kicad-libraries">Espressif KiCad libraries</a> (CC-BY-SA 4.0).
+</footer>
+</div>
+
+<script type="module" src="vendor/esp-web-tools/install-button.js"></script>
+<script>
+(function(){
+  var flash=document.getElementById('flash'), port=document.getElementById('port'),
+      btn=document.getElementById('installer'), name=document.getElementById('buildname');
+  function update(){
+    var b=flash.value+'-'+port.value;
+    btn.setAttribute('manifest','manifests/'+b+'.json');
+    name.textContent=b;
+  }
+  flash.addEventListener('change',update); port.addEventListener('change',update); update();
+  if(!('serial' in navigator)) document.getElementById('unsupported').style.display='block';
+  fetch('firmware/builds.json').then(function(r){return r.json()}).then(function(list){
+    var tb=document.getElementById('builds');
+    list.forEach(function(x){
+      var tr=document.createElement('tr');
+      [x.name,x.flash,x.partitions,x.cdc,x.sha256.slice(0,16)].forEach(function(t,i){
+        var td=document.createElement('td');
+        if(i===0){var a=document.createElement('a');a.href='firmware/'+x.name+'.bin';a.textContent=x.name+'.bin';td.appendChild(a);}
+        else if(i===4){var c=document.createElement('code');c.textContent=t;td.appendChild(c);}
+        else td.textContent=t;
+        tr.appendChild(td);
+      });
+      tb.appendChild(tr);
+    });
+  }).catch(function(){});
+})();
+</script>
+</body>
+</html>
