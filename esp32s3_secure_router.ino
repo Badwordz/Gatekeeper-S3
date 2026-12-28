@@ -5,15 +5,19 @@
  *
  * Pins
  *   GPIO48  RGB status / activity LED (WS2812)
- *   GPIO0   BOOT button: hold 5 s while running = factory reset
+ *   GPIO0   BOOT button: short press = unlock the first-start setup, hold 5 s while running = factory reset
  *
- * DNS ad blocker: blocklist lives in PSRAM, domains packed at 7 bits per character.
+ * DNS ad blocker: the blocklist is a sorted table of 48-bit hashes in PSRAM (6 bytes per domain, room for about 1.1 million).
  * Needs Tools -> PSRAM: OPI PSRAM (N8R8/N16R8) or QSPI PSRAM (R2); without PSRAM only a tiny list fits.
  * Storage: unallocated flash behind the partition table is claimed at runtime as an extra LittleFS volume
  * (set Tools -> Flash Size to the real chip size, e.g. 8 MB). Blocklist and DNS cache are kept there
  * AES-256-CTR encrypted + HMAC-SHA256 authenticated, and stay resident in PSRAM for fast lookups.
  *
+ * Building: it compiles in the Arduino IDE, but only the PlatformIO build (platformio.ini next to this file) has the tuned
+ * Wi-Fi and network settings. The prebuilt web flasher images use that build.
+ *
  * LED colours
+ *   purple  (blinking) first start: press BOOT to unlock the setup page, then green
  *   purple  booting          blue    AP only (no upstream configured)
  *   amber   (blinking) connecting / upstream offline
  *   green   online & NAT active
@@ -22,9 +26,13 @@
  */
 
 // ---- optional features ----
-// WireGuard VPN uplink. Needs the Arduino library "WireGuard-ESP32" (Library Manager, by Tinkerforge).
+#define GK_VERSION "1.1"
+// WireGuard VPN uplink. Needs the Arduino library "WireGuard-ESP32" in the lib folder of the repository.
 // If you do not want the VPN, or the library is not installed, set this to 0.
 #define ENABLE_WIREGUARD 1
+#ifndef BOARD_HAS_PSRAM
+#warning "PSRAM is not enabled: Arduino Strings are then limited to 64 KB, too small for the dashboard page"
+#endif
 #if ENABLE_WIREGUARD
 #include <WireGuard-ESP32.h>
 #endif
@@ -57,7 +65,8 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/semphr.h>
-#include "esp_freertos_hooks.h"
+#include "esp_timer.h"
+#include "freertos/idf_additions.h"
 
 
 #define RGB_PIN 48
@@ -108,7 +117,40 @@ struct Cfg {
 } cfg;
 
 Preferences prefs;
-WebServer server(80);
+// The stock WebServer serves one connection at a time and waits up to 5 s on a connection that sends nothing. Browsers open
+// such spare connections in advance, which froze every page. Here new connections are parked until their request arrives.
+class QuickServer : public WebServer {
+ public:
+  explicit QuickServer(int port) : WebServer(port) {}
+  void handleClient() override {
+    for (int i = 0; i < SLOTS; i++) {                                  // accept everything that is waiting
+      if (used[i]) continue;
+      NetworkClient c = _server.accept();
+      if (!c) break;
+      c.setNoDelay(true);
+      wait[i] = c; since[i] = millis(); used[i] = true;
+    }
+    for (int n = 0; n < SLOTS; n++) {                                  // serve one connection that has something to say, in turn
+      const int i = (next + n) % SLOTS;
+      if (!used[i]) continue;
+      if (wait[i].available() > 0) {
+        _currentClient = wait[i]; _currentStatus = HC_WAIT_READ; _statusChange = millis();
+        drop(i); next = (i + 1) % SLOTS;
+        WebServer::handleClient();
+        return;
+      }
+      if (!wait[i].connected() || millis() - since[i] > 4000) drop(i);
+    }
+  }
+ private:
+  static const int SLOTS = 6;
+  void drop(int i) { wait[i] = NetworkClient(); used[i] = false; }
+  NetworkClient wait[SLOTS];
+  uint32_t since[SLOTS] = {0};
+  bool used[SLOTS] = {false};
+  int next = 0;
+};
+QuickServer server(80);
 
 static const uint32_t KDF_ITER   = 20000;
 static const uint32_t SESSION_MS = 10UL * 60UL * 1000UL;
@@ -126,8 +168,14 @@ static uint32_t dnsQ0 = 0, dnsB0 = 0;                // lifetime DNS counters fr
 uint32_t offlineSince = 0;
 static bool staAlt = false, staSwitch = false;       // failover: which upstream is in use / a switch is pending
 static uint8_t staFails = 0;
-static String bootCredText;                          // first-boot credentials: RAM only, shown again on Serial for a while
-static uint32_t bootCredUntil = 0, bootCredLast = 0;
+// First-start setup (captive portal): open AP "Gatekeeper-Setup-XXXX" until an admin is configured.
+// Claiming the router needs a short press on the BOOT button, so only someone at the board can do it.
+static bool     setupMode = false;                   // true until the setup form has been saved
+static bool     setupClosed = false;                 // setup window expired: AP is off, a BOOT press restarts it
+static uint32_t setupUntil = 0;                      // end of the 10 minute setup window
+static uint32_t setupOkUntil = 0;                    // BOOT pressed: the form is accepted until then
+static String   setupTok;                            // one-time form token (created when the page is first served)
+static uint8_t  setupBad = 0;                        // rejected submissions in this setup session
 static volatile uint32_t ledFlashUntil = 0;         // new-device alert
 static uint64_t trDl[256], trUl[256];                // bytes per client, indexed by the last octet of its address
 
@@ -138,19 +186,6 @@ struct EncR { File f; mbedtls_aes_context aes; mbedtls_md_context_t md; uint8_t 
 static const int CPKT = 512;
 struct CEnt { uint64_t key; uint32_t stored, ttl; uint16_t len; uint8_t pkt[CPKT]; };
 
-struct FlashList {                                                      // flash-resident blocklist: memory only holds a small index of it
-  File f;                                                               // open handle on /bl.bin
-  uint8_t iv[16];                                                       // AES-CTR start counter of the payload
-  uint32_t hdrSize, payloadBytes, count, rawBytes;
-  uint32_t nAnch, poolUsed, poolCap, bloomBits;
-  uint32_t* aBit;                                                       // bit offset of the first domain of every block
-  uint32_t* aStr;                                                       // where that domain's text is in pool
-  char* pool;                                                           // texts of the block-leading domains
-  uint8_t* bloom;                                                       // Bloom filter over all domains
-  uint8_t* rd;                                                          // read buffers for one block
-  FlashList() : hdrSize(0), payloadBytes(0), count(0), rawBytes(0), nAnch(0), poolUsed(0), poolCap(0), bloomBits(0),
-                aBit(nullptr), aStr(nullptr), pool(nullptr), bloom(nullptr), rd(nullptr) { memset(iv, 0, sizeof(iv)); }
-};
 
 // ------------------------------------------------------------------ log ring
 static const int LOGN = 24;
@@ -696,7 +731,20 @@ static bool dhcpStaticHandle(const uint8_t* f, int n) {
   return true;
 }
 
-static err_t apHook(struct netif* n, struct pbuf* p) {
+// Packets waiting to be sent use up the internal RAM when a fast sender meets a slow link. Keep a reserve for everything else:
+// below it the newest packet is dropped, which TCP answers by slowing down. (WiFi buffers cannot live in PSRAM.)
+static const size_t RAM_RESERVE = 14 * 1024;
+static volatile uint32_t ramLow = 0xFFFFFFFF, ramDrops = 0;
+static inline bool ramShort() {
+  const uint32_t f = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (f < ramLow) ramLow = f;
+  if (f >= RAM_RESERVE) return false;
+  ramDrops = ramDrops + 1;
+  return true;
+}
+
+static IRAM_ATTR err_t apHook(struct netif* n, struct pbuf* p) {
+  if (p->tot_len > 400 && ramShort()) return ERR_MEM;
   trCount(p, false);
   apTxBytes = apTxBytes + p->tot_len; apTxPk = apTxPk + 1;
   if (looksLikeDhcp(p, 67, 68)) {                                      // server -> client: remember MAC -> IP
@@ -707,7 +755,7 @@ static err_t apHook(struct netif* n, struct pbuf* p) {
   return apOrig(n, p);
 }
 static netif_input_fn apInOrig = nullptr;
-static err_t apInHook(struct pbuf* p, struct netif* n) {              // client -> server: remember the host name
+static IRAM_ATTR err_t apInHook(struct pbuf* p, struct netif* n) {              // client -> server: remember the host name
   apNetif = n;
   trCount(p, true);
   if (looksLikeDhcp(p, 68, 67)) {
@@ -718,7 +766,8 @@ static err_t apInHook(struct pbuf* p, struct netif* n) {              // client 
   }
   return apInOrig(p, n);
 }
-static err_t staHook(struct netif* n, struct pbuf* p) {
+static IRAM_ATTR err_t staHook(struct netif* n, struct pbuf* p) {
+  if (p->tot_len > 400 && ramShort()) return ERR_MEM;
   staTxBytes = staTxBytes + p->tot_len; staTxPk = staTxPk + 1;
   return staOrig(n, p);
 }
@@ -787,28 +836,15 @@ static void installHooks() {
 }
 
 static const int HN = 60;                          // 60 one-second samples
-// ---- per-core CPU load: a priority-0 task spins on each core; the busier the core, the less often it gets to run ----
-static volatile uint32_t spinCnt[2] = {0, 0};
-static uint32_t spinMax[2] = {1, 1};
+// ---- per-core CPU load: 100% minus the time the idle task really ran (FreeRTOS run-time statistics, in microseconds) ----
 static const int CPU_HN = 60;
 static uint8_t cpu0Hist[CPU_HN] = {0}, cpu1Hist[CPU_HN] = {0};
 static uint8_t cpuHead = 0, cpuCur0 = 0, cpuCur1 = 0;
-static void spinTask(void* arg) {
-  const int c = (int)(intptr_t)arg;
-  uint32_t n = 0;
-  for (;;) {
-    for (int i = 0; i < 1024; i++) __asm__ __volatile__("nop");
-    n += 1024;
-    spinCnt[c] = n;
-  }
-}
-static void cpuMeterStart() {
-  xTaskCreatePinnedToCore(spinTask, "spin0", 2048, (void*)0, 0, NULL, 0);
-  xTaskCreatePinnedToCore(spinTask, "spin1", 2048, (void*)1, 0, NULL, 1);
-  uint32_t a0 = spinCnt[0], a1 = spinCnt[1];
-  delay(500);                                                          // calibrate while the system is quiet
-  uint32_t r0 = (spinCnt[0] - a0) * 2, r1 = (spinCnt[1] - a1) * 2;
-  spinMax[0] = r0 ? r0 : 1; spinMax[1] = r1 ? r1 : 1;
+static int cpuLoadOf(int core, uint32_t idleUs, uint32_t wallUs) {
+  (void)core;
+  if (!wallUs) return 0;
+  int load = 100 - (int)((uint64_t)idleUs * 100 / wallUs);
+  return load < 0 ? 0 : (load > 100 ? 100 : load);
 }
 
 static uint32_t hDl[HN], hUl[HN];
@@ -913,23 +949,15 @@ static void saveCfg() {
 }
 static void loadCfg() {
   prefs.begin("router", false);
-  if (!prefs.isKey("hash")) {              // first boot / after factory reset
-    String adminPw = randPw(14);
-    cfg.apPass = randPw(14);
+  if (!prefs.isKey("hash")) {              // first boot / after factory reset: captive-portal setup, no secrets are generated here
+    setupMode = true;
     uint8_t m[6]; esp_read_mac(m, ESP_MAC_WIFI_SOFTAP);
     char id[8]; snprintf(id, sizeof(id), "%02X%02X", m[4], m[5]);
-    cfg.apSsid = String("Gatekeeper-") + id;
-    cfg.salt = randHex(16);
-    cfg.hash = kdf(cfg.salt, adminPw);
-    saveCfg();
-    // Credentials go to Serial ONLY (never into the web-visible log). They are kept in RAM and repeated every
-    // 10 s for 10 minutes (or until the first login), because a USB serial monitor often attaches after the first print.
-    bootCredText = String("\n===== FIRST BOOT CREDENTIALS =====\n Wi-Fi SSID     : ") + cfg.apSsid + "\n Wi-Fi password: " + cfg.apPass +
-                   "\n Admin page     : http://192.168." + String(cfg.apOct) + ".1/\n Admin password : " + adminPw +
-                   "\n (repeated every 10 s for 10 minutes or until the first login; type help for more)\n==================================\n";
-    bootCredUntil = millis() + 600000UL;
-    sPrint(bootCredText);
-    logMsg("First boot: credentials printed on Serial");
+    cfg.apSsid = String("Gatekeeper-Setup-") + id;
+    cfg.apPass = "";
+    setupUntil = millis() + 600000UL;
+    sPrint(String("\nFirst start: join the open Wi-Fi network \"") + cfg.apSsid + "\", press the BOOT button once and follow the page that opens.\n");
+    logMsg("First start: setup portal open");
     return;
   }
   cfg.staSsid = prefs.getString("staSsid", ""); cfg.staPass = prefs.getString("staPass", "");
@@ -1003,7 +1031,7 @@ static void enableNatAndDns() {
   d2.ip.u_addr.ip4.addr = esp_ip4addr_aton(cfg.dns2.c_str());
   if (d2.ip.u_addr.ip4.addr == 0) d2.ip.u_addr.ip4.addr = esp_ip4addr_aton("8.8.8.8");
 
-  if (cfg.adblock && dnsRunning) {                      // clients ask us; we filter and forward to dns1/dns2
+  if ((cfg.adblock || setupMode) && dnsRunning) {       // clients ask us; we filter and forward to dns1/dns2 (setup: every name leads to the portal)
     d1.ip.u_addr.ip4.addr = (uint32_t)apIp();
     d2.ip.u_addr.ip4.addr = d1.ip.u_addr.ip4.addr;     // no public backup, or devices would bypass the filter
   }
@@ -1018,13 +1046,23 @@ static void enableNatAndDns() {
 
   esp_err_t e = esp_netif_napt_enable(ap);
   natDone = (e == ESP_OK);
+  logMsg(String("Memory: ") + ESP.getFreeHeap() / 1024 + " KB internal free, lowest " + ESP.getMinFreeHeap() / 1024 + " KB");
   logMsg(natDone ? "NAPT active" : String("NAPT activation FAILED (err ") + e + ")");
+}
+
+static struct netif* vpnNif = nullptr;
+static void vpnKeepRoute() {                                            // a Wi-Fi reconnect makes the upstream the default route again: put the tunnel back
+  if (!vpnUp || !vpnNif || netif_default == vpnNif) return;
+  LOCK_TCPIP_CORE();
+  netif_set_default(vpnNif);
+  UNLOCK_TCPIP_CORE();
 }
 
 static void onWiFiEvent(arduino_event_id_t ev, arduino_event_info_t info) {
   switch (ev) {
     case ARDUINO_EVENT_WIFI_STA_GOT_IP:
       staUp = true; reconnDelay = 3000; staFails = 0;
+      vpnKeepRoute();
       logMsg("Upstream connected, IP " + WiFi.localIP().toString());
       if (!natDone && !vpnPending) {                           // once per boot: restarting DHCP would drop client leases
         if (vpnWanted()) { vpnPending = true; logMsg("VPN: clients get internet only after the tunnel is up (kill switch)"); }
@@ -1065,6 +1103,16 @@ static void onWiFiEvent(arduino_event_id_t ev, arduino_event_info_t info) {
 static void startAp() {
   IPAddress ip = apIp();
   WiFi.softAPConfig(ip, ip, IPAddress(255, 255, 255, 0));
+  if (setupMode) {                                       // open network for the first-start portal only
+    WiFi.softAP(cfg.apSsid.c_str(), (const char*)NULL, cfg.apChannel, false, 3);
+    wifi_config_t sc;
+    esp_wifi_get_config(WIFI_IF_AP, &sc);
+    sc.ap.authmode = WIFI_AUTH_OPEN;
+    sc.ap.max_connection = 3;
+    esp_wifi_set_config(WIFI_IF_AP, &sc);
+    logMsg("Setup AP started: " + cfg.apSsid + " (open, ch " + cfg.apChannel + ")");
+    return;
+  }
   const uint8_t mx = cfg.maxCli > ESP_WIFI_MAX_CONN_NUM ? ESP_WIFI_MAX_CONN_NUM : cfg.maxCli;
   WiFi.softAP(cfg.apSsid.c_str(), cfg.apPass.c_str(), cfg.apChannel, cfg.hidden, mx);
 
@@ -1128,6 +1176,9 @@ static void ledTask(void*) {
     bool blink = (tick / 10) % 2;                       // 500 ms
     if (ledForce)                    { r = 255; }
     else if ((int32_t)(ledFlashUntil - millis()) > 0) { if ((tick / 3) % 2) { r = 255; g = 140; } }   // new device joined
+    else if (setupMode)              { if (setupClosed) { if ((tick / 20) % 4 == 0) b = 40; }          // window over: short blue flash
+                                       else if ((int32_t)(setupOkUntil - millis()) > 0 && setupOkUntil) g = 120;   // unlocked: green
+                                       else if ((tick / 4) % 2) { r = 110; b = 110; } }                   // waiting for BOOT: fast purple blink
     else if (otaBusy)                { r = 80; b = 80; }
     else if (!cfg.staSsid.length())  { b = 50; }                    // AP only
     else if (!staUp)                 { if (blink) { r = 90; g = 45; } }
@@ -1148,22 +1199,20 @@ static void ledTask(void*) {
       uint32_t ab = apTxBytes, sb = staTxBytes;
       uint32_t dd = ab - lastAB, du = sb - lastSB;
       lastAB = ab; lastSB = sb;
+      static uint32_t lastIdle[2] = {0, 0}, lastWall = 0;
+      uint32_t wall = (uint32_t)esp_timer_get_time(), dw = wall - lastWall;
+      int ld[2];
+      for (int c = 0; c < 2; c++) {
+        uint32_t id = (uint32_t)ulTaskGetIdleRunTimeCounterForCore(c);
+        ld[c] = lastWall ? cpuLoadOf(c, id - lastIdle[c], dw) : 0;
+        lastIdle[c] = id;
+      }
+      lastWall = wall;
       portENTER_CRITICAL(&histMux);
       hDl[hHead] = dd; hUl[hHead] = du; hHead = (hHead + 1) % HN;
       curDl = dd; curUl = du; sessDown += dd; sessUp += du;
-      static uint32_t lastSp[2] = {0, 0};
-      static bool spInit = false;
-      if (!spInit) { lastSp[0] = spinCnt[0]; lastSp[1] = spinCnt[1]; spInit = true; }
-      for (int c = 0; c < 2; c++) {
-        uint32_t cur = spinCnt[c], d = cur - lastSp[c];
-        lastSp[c] = cur;
-        if (d > spinMax[c]) spinMax[c] = d;
-        int load = 100 - (int)((uint64_t)d * 100 / (spinMax[c] ? spinMax[c] : 1));
-        if (load < 0) load = 0;
-        if (load > 100) load = 100;
-        if (c == 0) { cpuCur0 = (uint8_t)load; cpu0Hist[cpuHead] = (uint8_t)load; }
-        else        { cpuCur1 = (uint8_t)load; cpu1Hist[cpuHead] = (uint8_t)load; }
-      }
+      cpuCur0 = (uint8_t)ld[0]; cpu0Hist[cpuHead] = cpuCur0;
+      cpuCur1 = (uint8_t)ld[1]; cpu1Hist[cpuHead] = cpuCur1;
       cpuHead = (uint8_t)((cpuHead + 1) % CPU_HN);
       //      cpu0Hist[cpuHead] = cpuCur0; cpu1Hist[cpuHead] = cpuCur1; cpuHead = (cpuHead + 1) % CPU_HN;
       portEXIT_CRITICAL(&histMux);
@@ -1175,9 +1224,10 @@ static void ledTask(void*) {
 // Blocklist storage: every domain is stored as 7-bit symbols (plain ASCII, so 8 characters take 7 bytes)
 // followed by a 0 terminator symbol, bit-packed into one big blob in PSRAM. A sorted table of 32-bit bit
 // offsets (the index) allows binary search. A listed domain also blocks all of its subdomains.
-struct BlockList {
-  uint8_t*  blob = nullptr;  uint32_t blobCapBytes = 0, bits = 0;
-  uint32_t* idx  = nullptr;  uint32_t idxCap = 0, count = 0;
+static const int HB = 6;                        // bytes per domain: a 48-bit hash
+struct BlockList {                              // sorted table of 48-bit hashes (the same idea as the ESP32-C3 AdBlock)
+  uint8_t*  tab = nullptr;                      // count hashes, big endian, sorted once the list is finished
+  uint32_t  cap = 0, count = 0;                 // capacity / entries in use
   uint32_t  rawBytes = 0;                       // size the same domains would need as plain 8-bit text
   bool      inPsram = false, truncated = false;
   uint32_t  sorted = 0, parsed = 0;             // entries already merged in sorted order / valid domains seen while loading
@@ -1185,22 +1235,16 @@ struct BlockList {
 } bl;
 
 static SemaphoreHandle_t blMtx = nullptr;
-static FlashList fl;                                                    // the list that lives in flash
-static volatile bool flReady = false;
 static String blWhy;
 static uint32_t blCapEst = 0;                                           // about how many domains the current update can hold
 static volatile bool blSaving = false;                                  // the flash write runs in its own task
 RTC_NOINIT_ATTR static uint32_t dbgMagic;                               // survives a reset: what was the blocklist code doing?
 RTC_NOINIT_ATTR static uint32_t dbgPhase;
 static inline void dbgSet(uint32_t p) { dbgMagic = 0xB10CB10CUL; dbgPhase = p; }                                                    // why the list is not in flash (shown on the dashboard)
-static SemaphoreHandle_t resMtx = nullptr;                              // guards fl, the hot set and the flash reads
-static uint64_t* hotTab = nullptr;                                      // "hot set": recent verdicts (hash with the verdict in bit 0)
-static uint32_t hotCap = 0;
-static volatile uint32_t statHot = 0, statBloomNeg = 0, statFlash = 0, statFalsePos = 0;
-static const int FL_BLOCK = 64;                                         // domains per index block
-static const int FL_RDBUF = 4096 + 64;
-static void flDrop();
-static bool flAttach();
+static SemaphoreHandle_t resMtx = nullptr;
+static uint32_t blFileBytes = 0;                                        // size of /bl.bin in flash (0: none)
+static void blLoadFlash();
+static void* blRealloc(void* p, size_t n);
 static volatile bool blReady = false, blLoading = false, blSavePending = false, blFsOk = false, blSaved = false;
 static uint32_t blLastChunk = 0;
 static char recentBl[12][64];
@@ -1208,172 +1252,170 @@ static volatile uint8_t recentHead = 0;
 static char allowArr[32][64];
 static volatile int allowN = 0;
 
-static inline uint8_t getSym(const uint8_t* b, uint32_t bit) {
-  uint32_t i = bit >> 3, sh = bit & 7;
-  uint16_t v = ((uint16_t)b[i] << 8) | b[i + 1];
-  return (v >> (9 - sh)) & 0x7F;
-}
-static inline void putSym(uint8_t* b, uint32_t bit, uint8_t sym) {
-  uint32_t i = bit >> 3, sh = bit & 7;
-  uint16_t mask = (uint16_t)0x7F << (9 - sh);
-  uint16_t v = ((uint16_t)b[i] << 8) | b[i + 1];
-  v = (v & ~mask) | ((uint16_t)(sym & 0x7F) << (9 - sh));
-  b[i] = v >> 8; b[i + 1] = v & 0xFF;
-}
-
 static void* blAlloc(size_t n) {
   return psramFound() ? heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) : heap_caps_malloc(n, MALLOC_CAP_8BIT);
 }
+// The table lives in one block that is reserved at boot and never given back: later the PSRAM is too fragmented for it.
+static uint8_t* blPool = nullptr;
+static size_t blPoolSize = 0;
+static void blPoolInit() {
+  if (blPool || !psramFound()) return;
+  size_t big = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM), keep = 1280 * 1024;   // keep: DNS cache, query log, pages, uploads
+  if (big < keep + 256 * 1024) return;
+  size_t n = big - keep;
+  if (n > 7168 * 1024) n = 7168 * 1024;
+  blPool = (uint8_t*)blAlloc(n);
+  if (blPool) { blPoolSize = n; logMsg(String("Blocklist memory reserved: ") + n / 1024 + " KB, room for " + (n - 8) / HB + " domains"); }
+}
+static uint8_t* tabAlloc(size_t n) { return blPool ? (n <= blPoolSize ? blPool : nullptr) : (uint8_t*)blAlloc(n); }
+static void tabFree(uint8_t* t) { if (t && t != blPool) heap_caps_free(t); }
 static void blFree() {
-  if (bl.blob) heap_caps_free(bl.blob);
-  if (bl.idx)  heap_caps_free(bl.idx);
-  bl.blob = nullptr; bl.idx = nullptr; bl.bits = 0; bl.count = 0;
-  bl.idxCap = 0; bl.blobCapBytes = 0; bl.rawBytes = 0; bl.truncated = false; bl.sorted = 0; bl.parsed = 0; bl.flashLimited = false;
+  tabFree(bl.tab);
+  bl.tab = nullptr; bl.count = 0; bl.cap = 0; bl.rawBytes = 0; bl.truncated = false; bl.sorted = 0; bl.parsed = 0; bl.flashLimited = false;
 }
 
-// ---- compare helpers ----
-static const uint8_t* gSortBlob = nullptr;
-static int idxCmp(uint32_t x, uint32_t y) {
-  if (x == y) return 0;
-  for (;;) {
-    uint8_t c = getSym(gSortBlob, x), d = getSym(gSortBlob, y);
-    if (c != d) return (int)c - (int)d;
-    if (c == 0) return 0;
-    x += 7; y += 7;
-  }
+// ---- hash table helpers ----
+static inline uint64_t hash48(const char* s) {                          // FNV-1a, mixed, 48 bits
+  uint64_t h = 1469598103934665603ULL;
+  for (; *s; s++) { h ^= (uint8_t)*s; h *= 1099511628211ULL; }
+  h ^= h >> 29; h *= 0xBF58476D1CE4E5B9ULL; h ^= h >> 32;
+  return h >> 16;
 }
-static int cmpPacked(const uint8_t* b, uint32_t bit, const char* q) {
-  for (;;) {
-    uint8_t c = getSym(b, bit), d = (uint8_t)*q;
-    if (c != d) return (int)c - (int)d;
-    if (c == 0) return 0;
-    bit += 7; q++;
-  }
+static inline uint64_t tabGet(const uint8_t* t, uint32_t i) {
+  const uint8_t* p = t + (size_t)i * HB;
+  return ((uint64_t)p[0] << 40) | ((uint64_t)p[1] << 32) | ((uint64_t)p[2] << 24) | ((uint64_t)p[3] << 16) | ((uint64_t)p[4] << 8) | p[5];
 }
-static bool blFind(const char* q) {
-  int lo = 0, hi = (int)bl.count - 1;
-  while (lo <= hi) {
-    int mid = (lo + hi) >> 1;
-    int c = cmpPacked(bl.blob, bl.idx[mid], q);
-    if (c == 0) return true;
-    if (c < 0) lo = mid + 1; else hi = mid - 1;
-  }
-  return false;
+static inline void tabPut(uint8_t* t, uint32_t i, uint64_t v) {
+  uint8_t* p = t + (size_t)i * HB;
+  p[0] = v >> 40; p[1] = v >> 32; p[2] = v >> 24; p[3] = v >> 16; p[4] = v >> 8; p[5] = (uint8_t)v;
 }
-
-// ---- heap sort with yields (no extra memory, no watchdog trouble) ----
-static uint32_t sortOps = 0;
-static void siftDown(uint32_t* a, int root, int end) {
-  for (;;) {
-    int child = 2 * root + 1;
-    if (child > end) return;
-    if (child + 1 <= end && idxCmp(a[child], a[child + 1]) < 0) child++;
-    if (idxCmp(a[root], a[child]) < 0) { uint32_t t = a[root]; a[root] = a[child]; a[child] = t; root = child; }
-    else return;
-    if ((++sortOps & 0x3FFF) == 0) vTaskDelay(1);
-  }
-}
-static void heapSortIdx(uint32_t* a, int n) {
-  if (n < 2) return;
-  for (int s = (n - 2) / 2; s >= 0; s--) siftDown(a, s, n - 1);
-  for (int end = n - 1; end > 0; end--) {
-    uint32_t t = a[0]; a[0] = a[end]; a[end] = t;
-    siftDown(a, 0, end - 1);
-  }
-}
-
-// ---- loading ----
-static String memNote() { return String("heap ") + ESP.getFreeHeap() / 1024 + " KB, PSRAM " + ESP.getFreePsram() / 1024 + " KB free"; }
-static bool blFindN(const char* q, uint32_t n) {                        // binary search in the first n (sorted) entries
+static bool tabFind(const uint8_t* t, uint32_t n, uint64_t h) {         // binary search in the first n (sorted) entries
   int64_t lo = 0, hi = (int64_t)n - 1;
   while (lo <= hi) {
     int64_t mid = (lo + hi) >> 1;
-    int c = cmpPacked(bl.blob, bl.idx[mid], q);
-    if (c == 0) return true;
-    if (c < 0) lo = mid + 1; else hi = mid - 1;
+    uint64_t v = tabGet(t, (uint32_t)mid);
+    if (v == h) return true;
+    if (v < h) lo = mid + 1; else hi = mid - 1;
   }
   return false;
 }
-// Called after every list: sorts the entries added since the last call, drops duplicates and merges them into the
-// sorted part. Because new domains are checked against that sorted part while loading, a domain that is in several
-// lists only uses memory once - so merging many lists fits much better than the raw sum of their sizes.
-static void blCommitRun() {
-  uint32_t n1 = bl.sorted, m = bl.count - n1;
-  if (!m) return;
-  dbgSet(2);
-  gSortBlob = bl.blob;
-  uint32_t* run = bl.idx + n1;
-  heapSortIdx(run, (int)m);
-  uint32_t w = 0;
-  for (uint32_t i = 0; i < m; i++) if (w == 0 || idxCmp(run[w - 1], run[i]) != 0) run[w++] = run[i];
-  m = w; bl.count = n1 + m;
-  if (n1 > 0 && m > 0) {
-    uint32_t* tmp = nullptr;
-    if (!psramFound() || heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) > (size_t)m * 4 + 1024 * 1024) tmp = (uint32_t*)blAlloc((size_t)m * 4);
-    if (tmp) {
-      memcpy(tmp, run, (size_t)m * 4);
-      int64_t i = (int64_t)n1 - 1, j = (int64_t)m - 1, k = (int64_t)n1 + (int64_t)m - 1;
-      while (j >= 0) {
-        if (i >= 0 && idxCmp(bl.idx[i], tmp[j]) > 0) bl.idx[k--] = bl.idx[i--];
-        else bl.idx[k--] = tmp[j--];
-        if ((++sortOps & 0x3FFF) == 0) vTaskDelay(1);
-      }
-      heap_caps_free(tmp);
-    } else heapSortIdx(bl.idx, (int)bl.count);                         // no memory for a merge buffer: sort everything instead
+static int cmp64(const void* a, const void* b) {
+  uint64_t x = *(const uint64_t*)a, y = *(const uint64_t*)b;
+  return x < y ? -1 : (x > y ? 1 : 0);
+}
+// In-place sort: the top 12 bits pick one of 4096 buckets (the hashes are uniformly spread), the buckets are
+// distributed in place (American flag sort) and every small bucket is then sorted on its own. Duplicates are dropped.
+static bool tabSortUnique(uint8_t* t, uint32_t& n) {
+  if (n < 2) return true;
+  uint32_t* st = (uint32_t*)blAlloc(2 * 4097 * sizeof(uint32_t));
+  if (!st) return false;
+  uint32_t* nx = st + 4097;
+  memset(st, 0, 4097 * sizeof(uint32_t));
+  for (uint32_t i = 0; i < n; i++) st[(tabGet(t, i) >> 36) + 1]++;
+  for (int b = 0; b < 4096; b++) st[b + 1] += st[b];
+  memcpy(nx, st, 4096 * sizeof(uint32_t));
+  uint32_t ops = 0, mx = 0;
+  for (uint32_t b = 0; b < 4096; b++) {
+    uint32_t e = st[b + 1];
+    if (e - st[b] > mx) mx = e - st[b];
+    while (nx[b] < e) {
+      uint64_t v = tabGet(t, nx[b]);
+      uint32_t bb = (uint32_t)(v >> 36);
+      if (bb == b) nx[b]++;
+      else { uint32_t j = nx[bb]++; uint64_t w = tabGet(t, j); tabPut(t, j, v); tabPut(t, nx[b], w); }
+      if ((++ops & 0x3FFFF) == 0) vTaskDelay(1);
+    }
   }
-  bl.sorted = bl.count;
+  uint64_t* loc = (uint64_t*)heap_caps_malloc((size_t)mx * 8 + 8, MALLOC_CAP_8BIT);
+  if (!loc) { heap_caps_free(st); return false; }
+  for (uint32_t b = 0; b < 4096; b++) {
+    uint32_t k = st[b + 1] - st[b], base = st[b];
+    if (k > 1) {
+      for (uint32_t i = 0; i < k; i++) loc[i] = tabGet(t, base + i);
+      qsort(loc, k, 8, cmp64);
+      for (uint32_t i = 0; i < k; i++) tabPut(t, base + i, loc[i]);
+    }
+    if ((b & 63) == 63) vTaskDelay(1);
+  }
+  heap_caps_free(loc); heap_caps_free(st);
+  uint32_t w = 0; uint64_t last = ~0ULL;
+  for (uint32_t i = 0; i < n; i++) {
+    uint64_t v = tabGet(t, i);
+    if (v != last) { tabPut(t, w++, v); last = v; }
+    if ((i & 0x3FFFF) == 0x3FFFF) vTaskDelay(1);
+  }
+  n = w;
+  return true;
+}
+
+static String memNote() { return String("heap ") + ESP.getFreeHeap() / 1024 + " KB, PSRAM " + ESP.getFreePsram() / 1024 + " KB free"; }
+static void blCommitRun() {                                             // sort + de-duplicate everything loaded so far
+  if (bl.count == bl.sorted) return;
+  dbgSet(2);
+  uint32_t n = bl.count;
+  if (!bl.tab || !tabSortUnique(bl.tab, n)) {
+    bl.count = 0; bl.sorted = 0; bl.truncated = true;
+    blWhy = "not enough memory to sort the list";
+    logMsg(String("Blocklist: not enough memory to sort the list (") + memNote() + ")");
+    dbgSet(0);
+    return;
+  }
+  bl.count = n; bl.sorted = n;
   dbgSet(0);
 }
 
 static bool blBegin() {
   if (!blLoading) xSemaphoreTake(blMtx, portMAX_DELAY);       // stays held until blFinish(): DNS then just forwards
-  blReady = false; blSaved = false;
-  blFree();
   bl.inPsram = psramFound();
-  size_t fm = bl.inPsram ? ESP.getFreePsram() : ESP.getFreeHeap() / 4;
-  size_t budget = bl.inPsram ? (fm > 2560 * 1024 ? fm - 1280 * 1024 : 0) : (fm < 96 * 1024 ? fm : 96 * 1024);
-  if (budget > 7168 * 1024) budget = 7168 * 1024;             // cap 7 MB and always keep 1.25 MB of PSRAM free for uploads, the merge and the index
+  size_t budget;
+  if (blPool) budget = blPoolSize - 8;
+  else {                                                               // no reserved block: take what is available in one piece
+    const size_t oldRes = (blReady && bl.tab) ? (size_t)bl.count * HB : 0;
+    size_t big = heap_caps_get_largest_free_block(bl.inPsram ? MALLOC_CAP_SPIRAM : (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    if (oldRes > big) big = oldRes;
+    budget = bl.inPsram ? (big > 1536 * 1024 ? big - 1024 * 1024 : 0) : big / 4;
+  }
   if (budget < 32 * 1024) {
-    blWhy = "not enough free PSRAM to load a list (it needs a board with 8 MB PSRAM)";
+    blWhy = "not enough free memory to load a list (it needs a board with 8 MB PSRAM)";
     logMsg(String("Blocklist update refused: ") + memNote());
     blLoading = false; xSemaphoreGive(blMtx);
     return false;
   }
-  size_t blobCap = budget / 10 * 8;
-  size_t idxCap  = (budget - blobCap) / 4;
+  size_t cap = budget / HB;
   bool flashLimited = false;
   if (blFsOk) {                                                        // the finished list is saved to flash: it has to fit in there
     size_t total = LittleFS.totalBytes(), used = LittleFS.usedBytes();
-    size_t oldList = flReady ? (size_t)(fl.hdrSize + fl.payloadBytes + 32) : 0;   // the old copy is replaced by the new one
-    size_t freeForList = total - (used > oldList ? used - oldList : 0);
+    size_t freeForList = total - (used > blFileBytes ? used - blFileBytes : 0);   // the old copy is replaced by the new one
     size_t room = freeForList > 65536 ? freeForList - 65536 : 0;
-    logMsg(String("Blocklist update: the flash volume has room for about ") + room / 1024 + " KB (roughly " + room / 19 + " domains)");
-    if (room < blobCap) { blobCap = room; flashLimited = true; }
-    if (idxCap > blobCap / 4) idxCap = blobCap / 4;
-    if (blobCap < 16 * 1024) {
+    logMsg(String("Blocklist update: the flash volume has room for about ") + room / 1024 + " KB (" + room / HB + " domains)");
+    if (room / HB < cap) { cap = room / HB; flashLimited = true; }
+    if (cap < 2048) {
       blWhy = "the flash volume is full; clear the list or give the volume more space";
       blLoading = false; xSemaphoreGive(blMtx);
       return false;
     }
   }
-  bl.blob = (uint8_t*)blAlloc(blobCap + 2);
-  bl.idx  = (uint32_t*)blAlloc(idxCap * 4);
-  if (!bl.blob || !bl.idx) { blFree(); blLoading = false; xSemaphoreGive(blMtx); return false; }
-  bl.blobCapBytes = blobCap; bl.idxCap = idxCap; bl.flashLimited = flashLimited;
-  blCapEst = (uint32_t)(blobCap / 17 < idxCap ? blobCap / 17 : idxCap);
+  blReady = false; blSaved = false;                            // from here on the running list is replaced
+  blFree();
+  bl.tab = tabAlloc(cap * HB + 8);
+  if (!bl.tab) {
+    blWhy = "no free block of memory for the list, restart the router";
+    logMsg(String("Blocklist update refused, no block of ") + cap * HB / 1024 + " KB: " + memNote());
+    blFree(); blLoading = false; xSemaphoreGive(blMtx); blLoadFlash(); return false; }
+  bl.cap = (uint32_t)cap; bl.flashLimited = flashLimited;
+  blCapEst = bl.cap;
   blLoading = true; blLastChunk = millis();
-  logMsg(String("Blocklist update started: room for about ") + blCapEst + " domains, " + blobCap / 1024 + " KB (" + memNote() + ")");
+  logMsg(String("Blocklist update started: room for about ") + blCapEst + " domains, " + (cap * HB) / 1024 + " KB (" + memNote() + ")");
   return true;
 }
 
 static void blAddDomain(const char* d, size_t n) {
   bl.parsed++;
-  if (bl.sorted && blFindN(d, bl.sorted)) return;                      // already present from an earlier list
-  if (bl.count >= bl.idxCap || (uint64_t)bl.bits + (uint64_t)(n + 1) * 7 + 16 > (uint64_t)bl.blobCapBytes * 8) { bl.truncated = true; return; }
-  bl.idx[bl.count++] = bl.bits;
-  for (size_t i = 0; i < n; i++) { putSym(bl.blob, bl.bits, (uint8_t)d[i]); bl.bits += 7; }
-  putSym(bl.blob, bl.bits, 0); bl.bits += 7;
-  bl.rawBytes += n + 1;
+  uint64_t h = hash48(d);
+  if (bl.sorted && tabFind(bl.tab, bl.sorted, h)) return;              // already present from an earlier list
+  if (bl.count >= bl.cap) { bl.truncated = true; return; }
+  tabPut(bl.tab, bl.count++, h);
+  bl.rawBytes += (uint32_t)n + 1;
 }
 
 static bool isIpToken(const char* t) {
@@ -1447,29 +1489,33 @@ static void blFinish() {
   if (!blLoading) return;
   logMsg(String("Blocklist finishing (") + memNote() + ")");
   blCommitRun();
+  if (bl.tab && bl.count && bl.tab != blPool) {                        // give the unused part of the buffer back
+    uint8_t* nt = (uint8_t*)blRealloc(bl.tab, (size_t)bl.count * HB + 8);
+    if (nt) bl.tab = nt;
+    bl.cap = bl.count;
+  }
   blLoading = false;
-  blReady = bl.count > 0;
+  blReady = bl.count > 0 && bl.tab;
   xSemaphoreGive(blMtx);
   blSavePending = blFsOk && bl.count > 0;
   if (!blFsOk) blWhy = "no flash volume is mounted (check Tools > Flash Size, the partition scheme and the log)";
   logMsg(String("Blocklist ready: ") + bl.count + " domains" + (bl.truncated ? (bl.flashLimited ? " (flash volume full, list cut)" : " (memory full, list cut)") : ""));
 }
-static void blLoadFlash();                                              // defined further down (storage section)
 static void blAbort() {                                                 // drop a half-finished update and bring back the last saved list
   if (!blLoading) return;
   blLoading = false; blReady = false; blSavePending = false;
   blFree();
   xSemaphoreGive(blMtx);
-  if (!flReady && !flAttach()) blLoadFlash();                          // a list in flash stays active during an update, so there is usually nothing to restore
-  logMsg((blReady || flReady) ? "Blocklist update aborted, previous list kept" : "Blocklist update aborted, no saved list to restore");
+  blLoadFlash();                                                       // the saved copy in flash is still there
+  logMsg(blReady ? "Blocklist update aborted, previous list restored" : "Blocklist update aborted, no saved list to restore");
 }
 static void blClear() {
   if (!blLoading) xSemaphoreTake(blMtx, portMAX_DELAY);
   blLoading = false; blReady = false; blSaved = false; blSavePending = false;
   blFree();
   xSemaphoreGive(blMtx);
-  flDrop();
   if (blFsOk) LittleFS.remove("/bl.bin");
+  blFileBytes = 0;
   logMsg("Blocklist cleared");
 }
 
@@ -1507,6 +1553,10 @@ static bool fsMount() {
   uint32_t usable = 0, phys = 0;
   esp_flash_get_size(NULL, &usable);
   esp_flash_get_physical_size(NULL, &phys);
+  if (phys && usable > phys) {                                         // built for a bigger chip than this one: never touch flash that does not exist
+    logMsg(String("Flash chip is only ") + phys / 1048576 + " MB, the firmware was built for " + usable / 1048576 + " MB");
+    usable = phys;
+  }
   uint32_t start = (endMax + 0xFFF) & ~0xFFFu;
   if (phys > usable)
     logMsg(String("Flash chip is ") + phys / 1048576 + " MB but the firmware is built for " + usable / 1048576 +
@@ -1593,324 +1643,50 @@ static bool decEnd(EncR& r) {                                         // verifie
   return ok;
 }
 
-// ---- flash-resident blocklist ('ABL3'): the encrypted, sorted list lives in flash; memory holds only a small index ----
-// File: header | AES-256-CTR encrypted payload | HMAC-SHA256 tag. The payload is the whole list in sorted order, every
-// domain as 7-bit symbols plus a 0 terminator. What stays in PSRAM: the first domain of every block of ~64 (sparse index),
-// a Bloom filter over all domains, and a hot set of recent verdicts. A lookup is: hot set -> Bloom filter (nearly every
-// unblocked name stops here) -> one block read + decrypt from flash. The whole file is verified (MAC) when it is attached.
-struct BlHdr { char magic[4]; uint32_t count, blobBytes, rawBytes; uint8_t iv[16]; };   // 'ABL2'
-struct BlHdr3 { char magic[4]; uint32_t count, payloadBytes, rawBytes; uint8_t iv[16]; };   // 'ABL3'
+// ---- blocklist file ('ABL4'): header | AES-256-CTR encrypted sorted hash table | HMAC-SHA256 tag ----
+// The table lives in PSRAM while the router runs; this file is its encrypted copy, loaded and verified (MAC) at boot.
+struct BlHdr4 { char magic[4]; uint32_t count, payloadBytes, rawBytes; uint8_t iv[16]; };   // 'ABL4'
 
 static void* blRealloc(void* p, size_t n) {
   return psramFound() ? heap_caps_realloc(p, n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) : heap_caps_realloc(p, n, MALLOC_CAP_8BIT);
 }
-static uint64_t hash64(const char* s) {
-  uint64_t h = 1469598103934665603ULL;
-  for (; *s; s++) { h ^= (uint8_t)*s; h *= 1099511628211ULL; }
-  h ^= h >> 29; h *= 0xBF58476D1CE4E5B9ULL; h ^= h >> 32;
-  return h ? h : 1;
-}
-static inline void bloomAddTo(FlashList& x, uint64_t h) {
-  uint32_t h1 = (uint32_t)h, h2 = (uint32_t)(h >> 32) | 1;
-  for (uint32_t i = 0; i < 8; i++) { uint32_t b = (h1 + i * h2) % x.bloomBits; x.bloom[b >> 3] |= (uint8_t)(1u << (b & 7)); }
-}
-static inline bool bloomHas(uint64_t h) {
-  if (!fl.bloom || !fl.bloomBits) return true;                         // no filter (not enough memory): everything goes to flash
-  uint32_t h1 = (uint32_t)h, h2 = (uint32_t)(h >> 32) | 1;
-  for (uint32_t i = 0; i < 8; i++) { uint32_t b = (h1 + i * h2) % fl.bloomBits; if (!(fl.bloom[b >> 3] & (1u << (b & 7)))) return false; }
-  return true;
-}
-static int hotLookup(uint64_t h) {                                     // 1 = known blocked, 0 = known not in the list, -1 = unknown
-  if (!hotTab || !hotCap) return -1;
-  uint64_t key = h & ~1ULL;
-  uint32_t i = (uint32_t)(h >> 7) % hotCap;
-  for (int p = 0; p < 4; p++) {
-    uint64_t e = hotTab[(i + p) % hotCap];
-    if (!e) return -1;
-    if ((e & ~1ULL) == key) return (int)(e & 1);
-  }
-  return -1;
-}
-static void hotInsert(uint64_t h, bool blocked) {
-  if (!hotTab || !hotCap) return;
-  uint64_t key = (h & ~1ULL) | (blocked ? 1ULL : 0ULL);
-  uint32_t i = (uint32_t)(h >> 7) % hotCap;
-  for (int p = 0; p < 4; p++) {
-    uint32_t idx = (i + p) % hotCap; uint64_t e = hotTab[idx];
-    if (!e || (e & ~1ULL) == (h & ~1ULL)) { hotTab[idx] = key; return; }
-  }
-  hotTab[(i + (esp_random() & 3)) % hotCap] = key;                     // full neighbourhood: replace a random one
-}
-static uint32_t hotBlockedCount() {
-  uint32_t n = 0;
-  if (hotTab) for (uint32_t i = 0; i < hotCap; i++) if (hotTab[i] & 1) n++;
-  return n;
-}
-static uint32_t flResidentBytes() {
-  return (fl.bloomBits + 7) / 8 + fl.nAnch * 8 + fl.poolUsed + hotCap * 8 + 3 * FL_RDBUF;
-}
-static void flFree(FlashList& x) {
-  if (x.f) x.f.close();
-  if (x.aBit) heap_caps_free(x.aBit);
-  if (x.aStr) heap_caps_free(x.aStr);
-  if (x.pool) heap_caps_free(x.pool);
-  if (x.bloom) heap_caps_free(x.bloom);
-  if (x.rd) heap_caps_free(x.rd);
-  x.aBit = nullptr; x.aStr = nullptr; x.pool = nullptr; x.bloom = nullptr; x.rd = nullptr;
-  x.nAnch = 0; x.poolUsed = 0; x.poolCap = 0; x.bloomBits = 0; x.count = 0;
-}
-static void flDrop() {                                                 // forget the list in flash (the file itself is removed by the caller)
-  if (!resMtx) return;
-  xSemaphoreTake(resMtx, portMAX_DELAY);
-  flReady = false;
-  FlashList old = fl;
-  fl = FlashList();
-  xSemaphoreGive(resMtx);
-  flFree(old);
-}
 
-static bool flReadDec(uint32_t off, uint8_t* dst, size_t n) {          // random access into the encrypted payload; caller holds resMtx
-  uint32_t aStart = off & ~15u;
-  size_t pre = off - aStart, need = pre + n;
-  if (need > (size_t)FL_RDBUF - 32) return false;
-  uint8_t* tmp = fl.rd;
-  uint8_t* out = fl.rd + FL_RDBUF;
-  if (!fl.f.seek(fl.hdrSize + aStart)) return false;
-  if (fl.f.read(tmp, need) != need) return false;
-  uint8_t ctr[16], blk[16];
-  memcpy(ctr, fl.iv, 16); memset(blk, 0, 16);
-  uint32_t add = aStart >> 4;                                          // CTR counter = iv + block number (big endian)
-  for (int i = 15; i >= 0 && add; i--) { uint32_t sum = ctr[i] + (add & 0xFF); ctr[i] = (uint8_t)sum; add = (add >> 8) + (sum >> 8); }
-  size_t nc = 0;
-  mbedtls_aes_crypt_ctr(&flAes, need, &nc, ctr, blk, tmp, out);
-  memcpy(dst, out + pre, n);
-  return true;
-}
-static bool flashFind(const char* q) {                                 // exact check of one name against the list in flash; caller holds resMtx
-  int lo = 0, hi = (int)fl.nAnch - 1, k = -1;
-  while (lo <= hi) {                                                   // last block whose first domain is <= q
-    int mid = (lo + hi) >> 1;
-    int c = strcmp(fl.pool + fl.aStr[mid], q);
-    if (c == 0) return true;
-    if (c < 0) { k = mid; lo = mid + 1; } else hi = mid - 1;
-  }
-  if (k < 0) return false;
-  uint32_t b0 = fl.aBit[k], b1 = (k + 1 < (int)fl.nAnch) ? fl.aBit[k + 1] : fl.payloadBytes * 8;
-  uint32_t byteStart = b0 >> 3, byteEnd = (b1 + 7) >> 3;
-  size_t len = byteEnd - byteStart;
-  uint8_t* blk = fl.rd + 2 * FL_RDBUF;
-  if (len > (size_t)FL_RDBUF - 64 || !flReadDec(byteStart, blk, len)) return false;
-  memset(blk + len, 0, 8);
-  statFlash = statFlash + 1;
-  uint32_t bit = b0 & 7, endBit = b1 - (byteStart << 3);
-  char cur[256];
-  while (bit + 7 <= endBit) {                                          // entries of the block, in sorted order
-    int n = 0;
-    for (;;) { uint8_t c = getSym(blk, bit); bit += 7; if (!c) break; if (n < 255) cur[n++] = (char)c; }
-    cur[n] = 0;
-    int c = strcmp(cur, q);
-    if (c == 0) return true;
-    if (c > 0) return false;
-  }
-  return false;
-}
-
-static bool flAttach() {                                               // open /bl.bin: verify it, build the index and filter in memory
-  if (!blFsOk || !keyOk || !LittleFS.exists("/bl.bin")) return false;
-  logMsg(String("Opening the blocklist from flash (") + memNote() + ")");
-  File f = LittleFS.open("/bl.bin", "r");
-  if (!f) return false;
-  BlHdr3 h;
-  if (f.read((uint8_t*)&h, sizeof(h)) != sizeof(h) || memcmp(h.magic, "ABL3", 4) != 0 || h.count == 0 || h.count > 20000000UL ||
-      h.payloadBytes < 4 || (size_t)f.size() != sizeof(h) + (size_t)h.payloadBytes + 32) { f.close(); return false; }   // other format: see blLoadFlash()
-  FlashList nf;
-  nf.count = h.count; nf.payloadBytes = h.payloadBytes; nf.rawBytes = h.rawBytes; nf.hdrSize = sizeof(h);
-  memcpy(nf.iv, h.iv, 16);
-  uint32_t maxAnch = h.count / FL_BLOCK + h.payloadBytes / 3000 + 8;
-  nf.aBit = (uint32_t*)blAlloc((size_t)maxAnch * 4);
-  nf.aStr = (uint32_t*)blAlloc((size_t)maxAnch * 4);
-  nf.poolCap = maxAnch * 24 + 4096;
-  nf.pool = (char*)blAlloc(nf.poolCap);
-  nf.bloomBits = h.count * 12 < 4096 ? 4096 : h.count * 12;
-  nf.bloom = (uint8_t*)blAlloc((nf.bloomBits + 7) / 8);
-  nf.rd = (uint8_t*)heap_caps_malloc(3 * FL_RDBUF, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  uint8_t* sb = (uint8_t*)heap_caps_malloc(8192 + 32, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  if (!nf.aBit || !nf.aStr || !nf.pool || !nf.rd || !sb) {
-    if (sb) heap_caps_free(sb);
-    flFree(nf); f.close();
-    logMsg("Not enough memory to open the blocklist in flash");
-    return false;
-  }
-  if (nf.bloom) memset(nf.bloom, 0, (nf.bloomBits + 7) / 8); else nf.bloomBits = 0;
-  EncR r;
-  bool ok = decBegin(r, f, (const uint8_t*)&h, sizeof(h), h.iv);
-  if (ok) {
-    size_t remaining = h.payloadBytes, have = 0;
-    uint64_t base = 0; uint32_t bit = 0, lastAnchor = 0;
-    char cur[256];
-    memset(sb, 0, 8192 + 32);
-    for (uint32_t i = 0; i < h.count && ok; i++) {
-      if (remaining && have - (bit >> 3) < 260) {                      // refill the decrypted window
-        size_t used = bit >> 3;
-        memmove(sb, sb + used, have - used); have -= used; base += (uint64_t)used * 8; bit &= 7;
-        size_t want = 8192 - have; if (want > remaining) want = remaining;
-        if (!decRead(r, sb + have, want)) { ok = false; break; }
-        have += want; remaining -= want;
-        memset(sb + have, 0, 8);
-      }
-      uint64_t start = base + bit;
-      int n = 0;
-      for (;;) {
-        if (bit + 7 > (uint32_t)have * 8) { ok = false; break; }
-        uint8_t c = getSym(sb, bit); bit += 7;
-        if (!c) break;
-        if (n < 255) cur[n++] = (char)c;
-      }
-      if (!ok) break;
-      cur[n] = 0;
-      if (i % FL_BLOCK == 0 || start - lastAnchor >= 24000) {          // same block rule as when the file was written
-        if (nf.nAnch >= maxAnch) { ok = false; break; }
-        if (nf.poolUsed + n + 1 > nf.poolCap) {
-          char* np = (char*)blRealloc(nf.pool, (size_t)nf.poolCap * 2);
-          if (!np) { ok = false; break; }
-          nf.pool = np; nf.poolCap *= 2;
-        }
-        nf.aBit[nf.nAnch] = (uint32_t)start; nf.aStr[nf.nAnch] = nf.poolUsed;
-        memcpy(nf.pool + nf.poolUsed, cur, n + 1); nf.poolUsed += n + 1; nf.nAnch++;
-        lastAnchor = (uint32_t)start;
-      }
-      if (nf.bloom) bloomAddTo(nf, hash64(cur));
-      if ((i & 0xFFF) == 0xFFF) delay(1);
-    }
-    while (ok && remaining) {                                          // padding at the end of the payload still belongs to the MAC
-      size_t k = remaining < 8192 ? remaining : 8192;
-      ok = decRead(r, sb, k); remaining -= k;
-    }
-    ok = decEnd(r) && ok;                                              // MAC check over the whole file
-  }
-  heap_caps_free(sb);
-  if (!ok) { flFree(nf); f.close(); logMsg("The blocklist in flash failed its integrity check, ignoring it"); return false; }
-  nf.f = f;
-  xSemaphoreTake(resMtx, portMAX_DELAY);
-  FlashList old = fl;
-  fl = nf;
-  if (hotTab) memset(hotTab, 0, (size_t)hotCap * 8);
-  flReady = true;
-  xSemaphoreGive(resMtx);
-  flFree(old);
-  blSaved = true;
-  blWhy = "";
-  logMsg(String("Blocklist opened from flash: ") + fl.count + " domains, " + flResidentBytes() / 1024 + " KB of index and filter in memory");
-  return true;
-}
-
-static void blSave() {                                                 // write the sorted list to flash, then keep only the index in memory
-  if (!blFsOk || !blReady || !keyOk) return;
-  // pass 1: size of the packed payload, number of index blocks, size of the block-leading texts
-  dbgSet(3);
-  uint64_t totalBits = 0; uint32_t nAnch = 0, lastA = 0; size_t poolBytes = 0;
-  for (uint32_t i = 0; i < bl.count; i++) {
-    uint32_t bit = bl.idx[i]; int n = 0;
-    while (n < 255 && getSym(bl.blob, bit)) { bit += 7; n++; }
-    if (i % FL_BLOCK == 0 || totalBits - lastA >= 24000) { nAnch++; poolBytes += n + 1; lastA = (uint32_t)totalBits; }
-    totalBits += (uint64_t)(n + 1) * 7;
-    if ((i & 0xFFFF) == 0xFFFF) vTaskDelay(1);
-  }
-  uint32_t payloadBytes = (uint32_t)((totalBits + 7) / 8);
-  size_t need = sizeof(BlHdr3) + payloadBytes + 32 + 32768;
-  logMsg(String("Saving blocklist to flash: ") + bl.count + " domains, payload " + payloadBytes / 1024 + " KB, " + nAnch + " index blocks (" + memNote() + ")");
-  if (psramFound() && ESP.getFreePsram() < (size_t)bl.count * 2 + poolBytes + (size_t)nAnch * 8 + 256 * 1024) {
-    blWhy = "not enough free PSRAM to build its index";
-    logMsg("Not enough free PSRAM to index the blocklist: it stays in PSRAM and is lost on reboot");
-    return;
-  }
+static void blSave() {                                                 // write the finished table to flash (it stays in PSRAM)
+  if (!blFsOk || !blReady || !keyOk || !bl.tab) return;
+  dbgSet(4);
+  const uint32_t n = bl.count;
+  const size_t payload = (size_t)n * HB;
+  size_t need = sizeof(BlHdr4) + payload + 32 + 32768;
+  logMsg(String("Saving blocklist to flash: ") + n + " domains, " + (payload + 1023) / 1024 + " KB (" + memNote() + ")");
   size_t freeB = LittleFS.totalBytes() - LittleFS.usedBytes();
   if (freeB < need) {                                                  // no room for old and new copy: give up the old one first
-    flDrop(); LittleFS.remove("/bl.bin"); LittleFS.remove("/bl.tmp");
+    LittleFS.remove("/bl.bin"); LittleFS.remove("/bl.tmp"); blFileBytes = 0;
     freeB = LittleFS.totalBytes() - LittleFS.usedBytes();
   }
   if (freeB < need) {
     logMsg(String("Blocklist needs ") + need / 1024 + " KB of flash but only " + freeB / 1024 + " KB are free: it stays in PSRAM and is lost on reboot");
     blWhy = String("it needs ") + need / 1024 + " KB but only " + freeB / 1024 + " KB of the flash volume are free";
-    blSaved = false;
+    blSaved = false; dbgSet(0);
     return;
   }
-  FlashList nf;
-  nf.count = bl.count; nf.payloadBytes = payloadBytes; nf.rawBytes = bl.rawBytes; nf.hdrSize = sizeof(BlHdr3);
-  nf.poolCap = (uint32_t)poolBytes + 16;
-  nf.aBit = (uint32_t*)blAlloc((size_t)nAnch * 4 + 4);
-  nf.aStr = (uint32_t*)blAlloc((size_t)nAnch * 4 + 4);
-  nf.pool = (char*)blAlloc(nf.poolCap);
-  nf.bloomBits = bl.count * 12 < 4096 ? 4096 : bl.count * 12;
-  nf.bloom = (uint8_t*)blAlloc((nf.bloomBits + 7) / 8);
-  nf.rd = (uint8_t*)heap_caps_malloc(3 * FL_RDBUF, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  if (!nf.aBit || !nf.aStr || !nf.pool || !nf.rd) { flFree(nf); blWhy = "not enough memory to build its index"; logMsg("Not enough memory to index the blocklist: it stays in PSRAM and is lost on reboot"); return; }
-  if (nf.bloom) memset(nf.bloom, 0, (nf.bloomBits + 7) / 8); else nf.bloomBits = 0;
-
-  BlHdr3 h; memcpy(h.magic, "ABL3", 4); h.count = bl.count; h.payloadBytes = payloadBytes; h.rawBytes = bl.rawBytes;
+  BlHdr4 h; memcpy(h.magic, "ABL4", 4); h.count = n; h.payloadBytes = (uint32_t)payload; h.rawBytes = bl.rawBytes;
   esp_fill_random(h.iv, 16);
-  memcpy(nf.iv, h.iv, 16);
   EncW w;
-  if (!encBegin(w, "/bl.tmp", (const uint8_t*)&h, sizeof(h), h.iv)) { flFree(nf); blWhy = "the file could not be created in flash"; logMsg("Saving blocklist failed (cannot create file)"); return; }
-  dbgSet(4);
-  // pass 2: write the domains in sorted order as a 7-bit packed stream while building the index and the filter
-  static uint8_t ob[4104];
-  memset(ob, 0, sizeof(ob));
-  uint32_t obits = 0, lastAnchor = 0; uint64_t outBit = 0, written = 0;
-  char cur[256];
-  bool ok = true;
-  for (uint32_t i = 0; i < bl.count && ok; i++) {
-    uint32_t bit = bl.idx[i]; int n = 0;
-    for (;;) { uint8_t c = getSym(bl.blob, bit); bit += 7; if (!c) break; if (n < 255) cur[n++] = (char)c; }
-    cur[n] = 0;
-    if (i % FL_BLOCK == 0 || outBit - lastAnchor >= 24000) {
-      nf.aBit[nf.nAnch] = (uint32_t)outBit; nf.aStr[nf.nAnch] = nf.poolUsed;
-      memcpy(nf.pool + nf.poolUsed, cur, n + 1); nf.poolUsed += n + 1; nf.nAnch++;
-      lastAnchor = (uint32_t)outBit;
-    }
-    if (nf.bloom) bloomAddTo(nf, hash64(cur));
-    for (int k = 0; k <= n; k++) {                                     // the characters, then the 0 terminator
-      putSym(ob, obits, k < n ? (uint8_t)cur[k] : 0); obits += 7; outBit += 7;
-      if (obits >= 32000) {
-        uint32_t nb = obits >> 3, rem = obits & 7;
-        uint8_t part = rem ? ob[nb] : 0;
-        ok = encWrite(w, ob, nb) && ok; written += nb;
-        vTaskDelay(pdMS_TO_TICKS(4));                                 // flash writes stall both cores: pace them so Wi-Fi keeps up
-        memset(ob, 0, sizeof(ob));
-        if (rem) ob[0] = part & (uint8_t)(0xFF << (8 - rem));
-        obits = rem;
-      }
-    }
-    if ((i & 0xFFF) == 0xFFF) vTaskDelay(1);
+  if (!encBegin(w, "/bl.tmp", (const uint8_t*)&h, sizeof(h), h.iv)) { blWhy = "the file could not be created in flash"; logMsg("Saving blocklist failed (cannot create file)"); dbgSet(0); return; }
+  bool ok = true; const uint8_t* p = bl.tab; size_t left = payload;
+  while (left && ok) {
+    size_t k = left < 16384 ? left : 16384;
+    ok = encWrite(w, p, k); p += k; left -= k;
+    vTaskDelay(pdMS_TO_TICKS(4));                                     // flash writes stall both cores: pace them so Wi-Fi keeps up
   }
-  if (obits) { uint32_t nb = (obits + 7) >> 3; ok = encWrite(w, ob, nb) && ok; written += nb; }
   ok = encEnd(w, "/bl.tmp") && ok;
-  if (!ok || written != payloadBytes || nf.nAnch != nAnch) { LittleFS.remove("/bl.tmp"); flFree(nf); blWhy = "writing to flash failed"; logMsg("Saving blocklist failed"); return; }
-
-  dbgSet(5);
-  logMsg("Blocklist file written, switching over");
-  // switch over: close the old file, move the new one into place, open it
-  xSemaphoreTake(resMtx, portMAX_DELAY);
-  flReady = false;
-  FlashList old = fl;
-  fl = FlashList();
-  if (old.f) old.f.close();
+  if (!ok) { LittleFS.remove("/bl.tmp"); blWhy = "writing to flash failed"; logMsg("Saving blocklist failed"); dbgSet(0); return; }
   LittleFS.remove("/bl.bin");
   LittleFS.rename("/bl.tmp", "/bl.bin");
-  nf.f = LittleFS.open("/bl.bin", "r");
-  if (nf.f) { fl = nf; if (hotTab) memset(hotTab, 0, (size_t)hotCap * 8); flReady = true; }
-  xSemaphoreGive(resMtx);
-  flFree(old);
-  if (!flReady) { flFree(nf); blWhy = "the saved file could not be reopened"; logMsg("Could not reopen the saved blocklist: it stays in PSRAM and is lost on reboot"); return; }
-  blSaved = true;
-  blWhy = "";
-  xSemaphoreTake(blMtx, portMAX_DELAY);                                // the big in-memory list is no longer needed
-  blReady = false;
-  blFree();
-  xSemaphoreGive(blMtx);
+  blFileBytes = (uint32_t)(sizeof(h) + payload + 32);
+  blSaved = true; blWhy = "";
   dbgSet(0);
-  logMsg(String("Blocklist stored in flash (encrypted): ") + fl.count + " domains, " + (sizeof(BlHdr3) + payloadBytes + 32) / 1024 +
-         " KB, " + flResidentBytes() / 1024 + " KB of index and filter in memory");
+  logMsg(String("Blocklist stored in flash (encrypted): ") + n + " domains, " + blFileBytes / 1024 + " KB");
 }
 
 static void blSaveTask(void*) { blSave(); dbgSet(0); blSaving = false; vTaskDelete(nullptr); }
@@ -1919,35 +1695,45 @@ static void blSaveStart() {
   blSaving = true;
   if (xTaskCreatePinnedToCore(blSaveTask, "blsave", 9216, NULL, 1, NULL, 1) != pdPASS) { blSave(); blSaving = false; }
 }
-static void blLoadFlash() {
+
+static void blLoadFlash() {                                            // verify the saved file and load the table into PSRAM
   if (!blFsOk || !keyOk || !LittleFS.exists("/bl.bin")) return;
   File f = LittleFS.open("/bl.bin", "r");
   if (!f) return;
-  BlHdr h;
-  if (f.read((uint8_t*)&h, sizeof(h)) != sizeof(h) || memcmp(h.magic, "ABL2", 4) != 0 || h.count == 0 || h.count > 20000000UL ||
-      h.blobBytes < 4 || (size_t)f.size() != sizeof(h) + (size_t)h.count * 4 + h.blobBytes + 32) {
-    f.close(); logMsg("Saved blocklist has an unknown format, ignoring it"); return;
+  BlHdr4 h;
+  const size_t fsz = f.size();
+  if (f.read((uint8_t*)&h, sizeof(h)) != sizeof(h) || memcmp(h.magic, "ABL4", 4) != 0 || h.count == 0 || h.count > 4000000UL ||
+      h.payloadBytes != h.count * (uint32_t)HB || fsz != sizeof(h) + (size_t)h.payloadBytes + 32) {
+    f.close();
+    logMsg("Saved blocklist is in an older or unknown format: removed, please load the lists again");
+    blWhy = "the saved list had an older format and was removed; load the lists again";
+    LittleFS.remove("/bl.bin"); blFileBytes = 0;
+    return;
   }
-  uint32_t* idx = (uint32_t*)blAlloc((size_t)h.count * 4);
-  uint8_t* blob = (uint8_t*)blAlloc((size_t)h.blobBytes + 2);
-  if (!idx || !blob) {
-    if (idx) heap_caps_free(idx);
-    if (blob) heap_caps_free(blob);
-    f.close(); logMsg("Not enough memory for the saved blocklist"); return;
-  }
+  uint8_t* tab = tabAlloc((size_t)h.payloadBytes + 8);
+  if (!tab) { f.close(); logMsg("Not enough memory for the saved blocklist"); blWhy = "not enough free PSRAM for the saved list"; return; }
   EncR r;
   bool ok = decBegin(r, f, (const uint8_t*)&h, sizeof(h), h.iv);
   if (ok) {
-    ok = decRead(r, (uint8_t*)idx, (size_t)h.count * 4) && decRead(r, blob, h.blobBytes);
+    uint8_t* p = tab; size_t left = h.payloadBytes;
+    while (ok && left) {
+      size_t k = left < 65536 ? left : 65536;
+      ok = decRead(r, p, k); p += k; left -= k;
+      vTaskDelay(1);
+    }
     ok = decEnd(r) && ok;                                             // MAC check: wrong key or damaged data is rejected
   }
   f.close();
-  if (!ok) { heap_caps_free(idx); heap_caps_free(blob); logMsg("Saved blocklist failed its integrity check, ignoring it"); return; }
+  if (ok) {                                                           // binary search needs a sorted table
+    uint64_t prev = tabGet(tab, 0);
+    for (uint32_t i = 1; i < h.count; i++) { uint64_t v = tabGet(tab, i); if (v <= prev) { ok = false; break; } prev = v; }
+  }
+  if (!ok) { tabFree(tab); logMsg("Saved blocklist failed its integrity check, ignoring it"); return; }
+  xSemaphoreTake(blMtx, portMAX_DELAY);
   blFree();
-  bl.idx = idx; bl.blob = blob; bl.count = h.count; bl.idxCap = h.count; bl.sorted = h.count;
-  bl.blobCapBytes = h.blobBytes; bl.bits = (h.blobBytes - 2) * 8; bl.rawBytes = h.rawBytes;
-  bl.inPsram = psramFound();
-  blReady = true; blSaved = true;
+  bl.tab = tab; bl.cap = bl.count = bl.sorted = h.count; bl.rawBytes = h.rawBytes; bl.inPsram = psramFound();
+  blReady = true; blSaved = true; blFileBytes = (uint32_t)fsz;
+  xSemaphoreGive(blMtx);
   logMsg(String("Blocklist loaded into PSRAM from flash: ") + bl.count + " domains");
 }
 
@@ -2210,37 +1996,16 @@ static bool isAllowed(const char* name) {
     s++;
   }
 }
-static bool flashBlocked(const char* name) {                           // flash-resident list: hot set -> Bloom filter -> flash
-  if (xSemaphoreTake(resMtx, pdMS_TO_TICKS(5)) != pdTRUE) return false;   // being replaced: let it through
-  bool hit = false;
-  if (flReady) {
-    const char* sfx = name;
-    while (strchr(sfx, '.')) {                                         // a.b.com -> a.b.com, b.com (never the bare TLD)
-      uint64_t h = hash64(sfx);
-      int hv = hotLookup(h);
-      if (hv == 1) { statHot = statHot + 1; hit = true; break; }
-      if (hv < 0) {
-        if (!bloomHas(h)) statBloomNeg = statBloomNeg + 1;
-        else if (flashFind(sfx)) { hotInsert(h, true); hit = true; break; }
-        else { statFalsePos = statFalsePos + 1; hotInsert(h, false); }
-      }
-      sfx = strchr(sfx, '.') + 1;
-    }
-  }
-  xSemaphoreGive(resMtx);
-  return hit;
-}
 static bool isBlocked(const char* name) {
-  if ((!blReady && !flReady) || isAllowed(name)) return false;
+  if (!blReady || isAllowed(name)) return false;
   if (blPauseUntil && (int32_t)(millis() - blPauseUntil) < 0) return false;     // temporarily paused from the dashboard
-  if (!blReady) return flashBlocked(name);                              // the list in flash (a freshly loaded one in RAM takes precedence until it is saved)
   if (xSemaphoreTake(blMtx, 0) != pdTRUE) return false;                // list is being replaced: let it through
   bool hit = false;
-  if (blReady) {
-    const char* s = name;
-    while (strchr(s, '.')) {
-      if (blFind(s)) { hit = true; break; }
-      s = strchr(s, '.') + 1;
+  if (blReady && bl.tab) {
+    const char* sfx = name;
+    while (strchr(sfx, '.')) {                                         // a.b.com -> a.b.com, b.com (never the bare TLD)
+      if (tabFind(bl.tab, bl.count, hash48(sfx))) { hit = true; break; }
+      sfx = strchr(sfx, '.') + 1;
     }
   }
   xSemaphoreGive(blMtx);
@@ -2310,6 +2075,11 @@ static void dnsHandleClient() {
   }
 
   uint64_t key = 0;
+  if (parsed && setupMode) {                                         // captive portal: every name resolves to this router
+    int m = buildReply(buf, qEnd, qt, out, 1, (uint32_t)apIp());
+    sendto(dnsSock, out, m, 0, (struct sockaddr*)&cli, sizeof(cli));
+    return;
+  }
   if (parsed) {
     uint32_t lip;
     if (!strcmp(name, "use-application-dns.net")) {                  // Firefox canary: NXDOMAIN tells it to keep DNS-over-HTTPS off
@@ -2514,6 +2284,11 @@ static void dnsTcpTask(void*) {
     close(c);
   }
 }
+// Tasks that never touch the flash can keep their stack in PSRAM: internal RAM is scarce and Wi-Fi needs it for packets.
+static void startPsTask(TaskFunction_t fn, const char* name, uint32_t stack, UBaseType_t prio) {
+  if (psramFound() && xTaskCreatePinnedToCoreWithCaps(fn, name, stack, NULL, prio, NULL, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS) return;
+  xTaskCreatePinnedToCore(fn, name, stack, NULL, prio, NULL, 1);
+}
 static void dnsTcpStart() {
   dnsTcpSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   if (dnsTcpSock < 0) return;
@@ -2524,7 +2299,7 @@ static void dnsTcpStart() {
   if (bind(dnsTcpSock, (struct sockaddr*)&a, sizeof(a)) < 0 || listen(dnsTcpSock, 4) < 0) {
     logMsg("DNS over TCP unavailable"); close(dnsTcpSock); dnsTcpSock = -1; return;
   }
-  xTaskCreatePinnedToCore(dnsTcpTask, "dnstcp", 8192, NULL, 2, NULL, 1);
+  startPsTask(dnsTcpTask, "dnstcp", 8192, 2);
   logMsg("DNS over TCP ready");
 }
 
@@ -2536,7 +2311,7 @@ static bool dnsStart() {
   a.sin_family = AF_INET; a.sin_port = htons(53); a.sin_addr.s_addr = (uint32_t)apIp();   // AP side only, never the upstream LAN
   if (bind(dnsSock, (struct sockaddr*)&a, sizeof(a)) < 0) { logMsg("DNS: cannot bind port 53"); return false; }
   up1 = inet_addr(cfg.dns1.c_str()); up2 = inet_addr(cfg.dns2.c_str());
-  xTaskCreatePinnedToCore(dnsTask, "dns", 8192, NULL, 2, NULL, 1);
+  startPsTask(dnsTask, "dns", 8192, 2);
   dnsTcpStart();
   dnsRunning = true;
   logMsg("DNS ad blocker running on " + apIp().toString());
@@ -2546,11 +2321,14 @@ static bool dnsStart() {
 static void adblockInit() {
   blMtx = xSemaphoreCreateMutex();
   resMtx = xSemaphoreCreateMutex();
+  if (setupMode) { dnsStart(); return; }                             // portal DNS only, nothing else is touched before setup
   if (!cfg.adblock) return;
+  blPoolInit();
   allowParse(cfg.allow);
   recordsParse(cfg.records);
   cryptoInit();
   blFsOk = fsMount();
+  if (blFsOk) { LittleFS.remove("/bl.tmp"); LittleFS.remove("/dns.tmp"); }                // leftovers of an interrupted save
   if (blFsOk && keyFresh) { LittleFS.remove("/bl.bin"); LittleFS.remove("/dns.bin"); }   // files of an older key are unreadable anyway
   if (blFsOk) logMsg(String("Flash volume: ") + LittleFS.totalBytes() / 1024 + " KB (" + (fsClaimed ? "claimed unallocated flash" : "partition table volume") + ")");
   else logMsg("No flash volume: blocklist and DNS cache will not survive a reboot");
@@ -2559,13 +2337,7 @@ static void adblockInit() {
   else logMsg("No PSRAM detected: only a small blocklist fits in internal RAM");
   cacheInit();                                                       // before the blocklist so its budget accounts for the cache
   cacheLoad();
-  hotCap = psramFound() ? 32768 : 512;                                // the "small relevant list": recent verdicts, kept in PSRAM
-  hotTab = (uint64_t*)blAlloc((size_t)hotCap * 8);
-  if (hotTab) memset(hotTab, 0, (size_t)hotCap * 8); else hotCap = 0;
-  if (!flAttach()) {                                                   // preferred: the list stays in flash
-    blLoadFlash();                                                     // older file format: load it, then convert it to the flash format
-    if (blReady) blSavePending = blFsOk;
-  }
+  blLoadFlash();                                                       // the saved list goes back into PSRAM
   if (cfg.qlog) qlogInit();
   dnsStart();
 }
@@ -2648,9 +2420,11 @@ static void secHeaders() {
     "default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-" + curNonce +
     "'; img-src 'self'; connect-src " + cspConnect() + "; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
 }
+static void setupPage();
 static bool gate() {                        // AP-side only; fresh CSP nonce per request
   if (!fromAp()) { server.send(403, "text/plain", "Forbidden"); return false; }
   curNonce = randHex(8);
+  if (setupMode) { setupPage(); return false; }       // before setup every URL shows the setup page (captive portal)
   return true;
 }
 static void redirect(const char* to) { secHeaders(); server.sendHeader("Location", to); server.send(303); }
@@ -2766,10 +2540,10 @@ set('log',s.log.slice().reverse().join('\n'));
 if(s.ab&&s.ab.on){const a=s.ab;set('ab-q',a.q.toLocaleString());set('ab-b',a.bk.toLocaleString());
 set('ab-p',a.q?(a.bk*100/a.q).toFixed(1)+'%':'-');
 set('ab-n',a.n.toLocaleString()+(a.loading?' (loading)':a.tr?(a.fcap?' (list cut: flash volume full)':' (list cut: staging memory full'+(a.cap?', room for about '+a.cap.toLocaleString():'')+')'):''));
-set('ab-m',a.md==='flash'?'flash '+fb(a.flb)+' (encrypted), plus '+fb(a.mem)+' index and filter in PSRAM':fb(a.mem)+' in '+(a.ps?'PSRAM':'internal RAM')+(a.md==='ram'&&a.fs?' (too big for flash: lost on reboot)':''));
-set('ab-lk',a.md==='flash'?a.lk[0].toLocaleString()+' from the hot set, '+a.lk[1].toLocaleString()+' rejected by the filter, '+a.lk[2].toLocaleString()+' read from flash ('+a.lk[3].toLocaleString()+' false hits); the hot set holds '+a.lk[4].toLocaleString()+' blocked domains':'-');
+set('ab-m',a.md==='tab'?fb(a.mem)+' hash table in '+(a.ps?'PSRAM':'internal RAM')+(a.flb?', plus an encrypted copy in flash ('+fb(a.flb)+')':''):'-');
+set('ab-lk',a.md==='tab'?'48-bit hash table in memory: every lookup is a binary search, no flash reads':'-');
 set('ab-s',a.raw?((1-a.blob/a.raw)*100).toFixed(1)+'% smaller than plain text':'-');
-set('ab-w',a.md==='flash'?'stored encrypted in flash':(a.why?'NOT in flash: '+a.why:(a.fs?(a.sv?'saved, AES-256 encrypted':'not saved yet'):'no flash volume')));
+set('ab-w',a.sv?'stored encrypted in flash (AES-256)':(a.why?'NOT in flash: '+a.why:(a.fs?'not saved yet':'no flash volume')));
 set('ab-t',a.to);set('ab-run',a.run?'running':'NOT running');
 set('ab-life',a.lq.toLocaleString()+' queries, '+a.lb.toLocaleString()+' blocked');
 set('ab-fs',a.fsT?fb(a.fsU)+' of '+fb(a.fsT)+(a.fsC?' (claimed unallocated flash)':''):'none');
@@ -2824,16 +2598,17 @@ const rd=r.body.getReader();let n=0;for(;;){const o=await rd.read();if(o.done)br
 const dt=(performance.now()-t0)/1000;set('spRes',(n*8/dt/1e6).toFixed(1)+' Mbit/s');set('spSub',fb(n)+' in '+dt.toFixed(1)+' s')}
 catch(e){set('spRes','Failed')}b.disabled=false});
 async function blPost(p,b){const r=await fetch(p+(p.includes('?')?'&':'?')+'csrf='+encodeURIComponent(csrf),{method:'POST',headers:{'Content-Type':'text/plain'},body:b||'',credentials:'same-origin'});
-if(!r.ok)throw new Error(p+' '+r.status);return r.json()}
+if(!r.ok){let m='';try{m=(await r.json()).err||''}catch(e){}throw new Error(m||(p+' '+r.status))}return r.json()}
 async function blSend(text){set('blSt','Preparing...');await blPost('/api/bl/begin');let i=0;const N=24000;
 while(i<text.length){let e=Math.min(text.length,i+N);if(e<text.length){const nl=text.lastIndexOf('\n',e);if(nl>i)e=nl+1}
-await blPost('/api/bl/chunk',text.slice(i,e));i=e;set('blSt','Uploading '+Math.round(i*100/text.length)+'%')}
+await blChunk(text.slice(i,e));i=e;set('blSt','Uploading '+Math.round(i*100/text.length)+'%')}
 set('blSt','Sorting...');const r=await blPost('/api/bl/end');set('blSt','Done: '+r.count.toLocaleString()+' domains')}
 function blBtn(id,fn){const b=$(id);if(!b)return;b.addEventListener('click',async()=>{b.disabled=true;try{await fn()}catch(e){set('blSt','Failed: '+(e.message||e))}b.disabled=false})}
 let blBusy=false;
+async function blChunk(t){for(let k=0;;k++){try{return await blPost('/api/bl/chunk',t)}catch(e){if(k>=15||!/memory/.test(e.message||''))throw e;await new Promise(r=>setTimeout(r,400))}}}
 async function pushText(text,prog){let i=0,cnt=0;const N=24000;
 while(i<text.length){let e=Math.min(text.length,i+N);if(e<text.length){const nl=text.lastIndexOf('\n',e);if(nl>i)e=nl+1}
-const r=await blPost('/api/bl/chunk',text.slice(i,e));cnt=r.count;i=e;prog(i/text.length)}return cnt}
+const r=await blChunk(text.slice(i,e));cnt=r.count;i=e;prog(i/text.length)}return cnt}
 async function updateAll(auto){
 if(blBusy)return;const urls=window.srcList||[];if(!urls.length){set('blSt','No sources configured');return}
 blBusy=true;let began=false;
@@ -2852,6 +2627,31 @@ set('blSt','Sorting...');const r=await blPost('/api/bl/end?ts='+Math.floor(Date.
 set('blSt','Done: '+r.count.toLocaleString()+' domains from '+urls.length+' list(s). Saving to flash in the background (about a minute)')}
 catch(e){if(began){try{await blPost('/api/bl/abort')}catch(_){}}set('blSt','Failed: '+(e.message||e))}
 blBusy=false}
+const HZ='hagezi/dns-blocklists/main/adblock/';
+// name, path on raw.githubusercontent.com, size, what it is for, level (1: only one of these at a time, they contain each other)
+const SG=[['Ads and trackers',[['OISD Big','sjhgvr/oisd/main/oisd_big.txt','219k','Ads, trackers, malware; made to avoid breaking sites. Always included'],
+['Hagezi Light',HZ+'light.txt','101k','Mild',1],['Hagezi Normal',HZ+'multi.txt','196k','Balanced',1],['Hagezi Pro',HZ+'pro.txt','240k','Stricter',1],
+['Hagezi Pro++',HZ+'pro.plus.txt','280k','Strict, may break a site now and then',1],['Hagezi Ultimate',HZ+'ultimate.txt','305k','Very strict, expect to allow some sites by hand',1],
+['AdGuard DNS','AdguardTeam/AdGuardSDNSFilter/gh-pages/Filters/filter.txt','209k','General ad and tracker list by AdGuard'],['StevenBlack','StevenBlack/hosts/master/hosts','86k','Classic hosts list: ads and malware']]],
+['Security',[['Hagezi Threats Mini',HZ+'tif.mini.txt','131k','Malware, phishing and scams, most active domains',2],['Hagezi Threats Medium',HZ+'tif.medium.txt','260k','Malware, phishing and scams, more complete',2],
+['Hagezi Fake shops',HZ+'fake.txt','10k','Fake shops and scam sites'],['Hagezi Pop-ups',HZ+'popupads.txt','74k','Pop-up advertising']]],
+['Devices and privacy',[['Windows / Office',HZ+'native.winoffice.txt','399','Microsoft telemetry'],['Samsung TV',HZ+'native.samsung.txt','194','Samsung ads and telemetry'],['LG TV',HZ+'native.lgwebos.txt','463','LG webOS ads and telemetry'],
+['Amazon',HZ+'native.amazon.txt','374','Fire TV and Alexa telemetry'],['TikTok',HZ+'native.tiktok.txt','540','TikTok tracking'],['Bypass via DoH',HZ+'doh.txt','4k','Encrypted DNS servers that devices use to get around this blocker']]],
+['Filters',[['Adult content','sjhgvr/oisd/main/oisd_nsfw.txt','505k','OISD NSFW: pornography and other adult sites'],['Gambling',HZ+'gambling.txt','751k','Gambling sites. Very large: check that the list still fits']]]];
+(()=>{const ta=document.querySelector('textarea[name=sources]'),box=$('sugg');if(!ta||!box)return;
+const RAW='https://raw.githubusercontent.com/',norm=u=>u.trim().replace('/refs/heads/','/'),lines=()=>ta.value.split('\n').map(x=>x.trim()).filter(Boolean),chips=[];
+const note=document.createElement('p');note.className='sm';
+const say=t=>{note.textContent=t};
+const mark=()=>{const have=lines().map(norm);chips.forEach(c=>{const on=have.includes(RAW+c.p);c.b.style.borderColor=on?'var(--ok)':'var(--bd)';c.b.style.color=on?'var(--ok)':'';c.b.firstChild.textContent=on?'\u2713 ':'+ ';c.b.setAttribute('aria-pressed',on)})};
+SG.forEach(g=>{const h=document.createElement('div');h.className='sm';h.style.margin='8px 0 4px';h.textContent=g[0];const r=document.createElement('div');r.className='row';
+g[1].forEach(x=>{const b=document.createElement('button');b.type='button';b.className='sec';b.title=x[3];b.style.cssText='padding:.35em .8em;border:1px solid var(--bd);border-radius:99px;font-size:.85em;font-weight:500';
+b.append(document.createElement('span'),x[0]+' ');const n=document.createElement('small');n.textContent=x[2];n.style.opacity='.65';b.append(n);const c={p:x[1],b:b,lv:x[4]||0};chips.push(c);
+b.addEventListener('click',()=>{const u=RAW+x[1];let l=lines(),t;
+if(l.some(y=>norm(y)===u)){if(x[1]===SG[0][1][0][1]){say('OISD Big is the fixed first list and stays in.');return}l=l.filter(y=>norm(y)!==u);t=x[0]+' removed.'}
+else{let out='';if(c.lv){const o=chips.filter(k=>k.lv===c.lv&&k!==c).map(k=>RAW+k.p),m=l.filter(y=>!o.includes(norm(y)));if(m.length<l.length)out=' It replaces the other list of this series, because they contain each other.';l=m}
+if(l.length>=8){say('There is room for 8 lists. Remove one first.');return}l.push(u);t=x[0]+' added: '+x[3]+'.'+out}
+ta.value=l.join('\n')+'\n';say(t+' Press "Save sources", then "Update all lists now".');mark()});r.append(b)});box.append(h,r)});
+box.append(note);say('Tap a list to add it, tap again to remove it. The number is its size in domains.');ta.addEventListener('input',mark);mark()})();
 blBtn('blAll',async()=>{await updateAll(false)});
 blBtn('blFileBtn',async()=>{const f=$('blFile').files[0];if(!f)throw new Error('choose a file first');
 try{await blSend(await f.text())}catch(e){try{await blPost('/api/bl/abort')}catch(_){}throw e}});
@@ -2993,18 +2793,20 @@ static void handleLogo() {                                             // browse
   server.send_P(200, "image/svg+xml", LOGO_SVG);
 }
 
-static void page(int code, const String& body) {
+static void page(int code, const String& body) {      // sent in pieces: head, stylesheet, body, end (no second copy of the big page in memory)
   secHeaders();
-  String h;
-  h.reserve(body.length() + sizeof(CSS) + 400);
-  h += F("<!doctype html><html lang=en><head><meta charset=utf-8>"
+  static const char H1[] = "<!doctype html><html lang=en><head><meta charset=utf-8>"
          "<meta name=viewport content='width=device-width,initial-scale=1'><meta name=color-scheme content=dark>"
-         "<link rel=icon type=image/svg+xml href=/logo.svg><meta name=theme-color content='#0b0f17'><title>Gatekeeper S3</title><style>");
-  h += CSS;
-  h += "</style></head><body>";
-  h += body;
-  h += "</body></html>";
-  server.send(code, "text/html", h);
+         "<link rel=icon type=image/svg+xml href=/logo.svg><meta name=theme-color content='#0b0f17'><title>Gatekeeper S3</title><style>";
+  static const char H2[] = "</style></head><body>", H3[] = "</body></html>";
+  const size_t cl = sizeof(CSS) - 1;
+  server.setContentLength(sizeof(H1) - 1 + cl + sizeof(H2) - 1 + body.length() + sizeof(H3) - 1);
+  server.send(code, "text/html", "");
+  server.sendContent(H1, sizeof(H1) - 1);
+  server.sendContent(CSS, cl);
+  server.sendContent(H2, sizeof(H2) - 1);
+  if (body.length()) server.sendContent(body.c_str(), body.length());
+  server.sendContent(H3, sizeof(H3) - 1);
 }
 
 // ------------------------------------------------------------------ stats API
@@ -3132,15 +2934,13 @@ static String buildStats() {
   j += ",\"q\":"; j += (uint32_t)dnsQ;
   j += ",\"bk\":"; j += (uint32_t)dnsBlocked;
   j += ",\"to\":"; j += (uint32_t)dnsTimeouts;
-  bool inFl = flReady;
-  j += ",\"md\":\""; j += inFl ? "flash" : (blReady ? "ram" : "none"); j += "\"";
-  j += ",\"n\":"; j += inFl ? fl.count : bl.count;
-  j += ",\"blob\":"; j += inFl ? fl.payloadBytes : (uint32_t)((bl.bits + 7) / 8);
-  j += ",\"mem\":"; j += inFl ? flResidentBytes() : (uint32_t)((bl.bits + 7) / 8 + (uint32_t)bl.count * 4);
-  j += ",\"flb\":"; j += inFl ? (fl.hdrSize + fl.payloadBytes + 32) : 0;
-  j += ",\"raw\":"; j += inFl ? fl.rawBytes : bl.rawBytes;
+  j += ",\"md\":\""; j += blReady ? "tab" : "none"; j += "\"";
+  j += ",\"n\":"; j += bl.count;
+  j += ",\"blob\":"; j += (uint32_t)(bl.count * HB);
+  j += ",\"mem\":"; j += blReady ? (uint32_t)(bl.count * HB) : 0;
+  j += ",\"flb\":"; j += blFileBytes;
+  j += ",\"raw\":"; j += bl.rawBytes;
   j += ",\"ps\":"; j += bl.inPsram ? 1 : 0;
-  j += ",\"lk\":["; j += (uint32_t)statHot; j += ','; j += (uint32_t)statBloomNeg; j += ','; j += (uint32_t)statFlash; j += ','; j += (uint32_t)statFalsePos; j += ','; j += hotBlockedCount(); j += "]";
   j += ",\"why\":\""; j += jsonEsc(blWhy); j += "\"";
   j += ",\"fcap\":"; j += bl.flashLimited ? 1 : 0; j += ",\"cap\":"; j += blCapEst;
   j += ",\"tr\":"; j += bl.truncated ? 1 : 0;
@@ -3226,6 +3026,13 @@ static bool loginLocked(uint32_t ip) {
   return k >= 0 && ltr[k].lockUntil && (int32_t)(millis() - ltr[k].lockUntil) < 0;
 }
 
+// Goes back to the dashboard by itself as soon as the router answers again after a restart.
+static String backScript() {
+  return "<script nonce=\"" + curNonce + "\">setTimeout(function p(){var c=new AbortController(),t=setTimeout(function(){c.abort()},1500);"
+         "fetch('/logo.svg?'+Date.now(),{cache:'no-store',signal:c.signal}).then(function(r){if(!r.ok)throw 0;location.replace('/')})"
+         ".catch(function(){clearTimeout(t);setTimeout(p,700)})},3500)</script>";
+}
+
 static void handleRoot() {
   if (!gate()) return;
   if (!authed()) {
@@ -3240,7 +3047,7 @@ static void handleRoot() {
   bool clash = staUp && ((uint32_t)sip & 0x00FFFFFF) == ((uint32_t)apIp() & 0x00FFFFFF);
   String H = "<input type=hidden name=csrf value=" + csrf + ">";
 
-  String b; b.reserve(12000);
+  String b; b.reserve(psramFound() ? 98304 : 12000);                   // in one go: growing it step by step is slow
   b += "<div class=wrap><header class=top><a class=brand href=#ov><img src=/logo.svg width=36 height=36 alt=''><div><h1>Gatekeeper S3</h1><div class=sm>Secure router &amp; ad blocker</div></div></a>"
        "<nav><a href=#ov>Overview</a><a href=#dv>Devices</a><a href=#sc>Security</a><a href=#tl>Tools</a><a href=#st>Settings</a></nav>"
        "<div class=row>"
@@ -3315,7 +3122,7 @@ static void handleRoot() {
          "<span>Blocked</span><span id=ab-b>-</span><span>Block rate</span><span id=ab-p>-</span>"
          "<span>Lifetime</span><span id=ab-life>-</span>"
          "<span>Domains in list</span><span id=ab-n>-</span><span>List memory</span><span id=ab-m>-</span><span>Lookups</span><span id=ab-lk>-</span>"
-         "<span>7-bit packing</span><span id=ab-s>-</span><span>Blocklist in flash</span><span id=ab-w>-</span>"
+         "<span>Compared to plain text</span><span id=ab-s>-</span><span>Blocklist in flash</span><span id=ab-w>-</span>"
          "<span>Flash volume</span><span id=ab-fs>-</span><span>DNS cache</span><span id=ab-cache>-</span>"
          "<span>Upstream timeouts</span><span id=ab-t>-</span><span>Upstream latency</span><span id=ab-lat>-</span></div>"
          "<div class=row style='margin-top:12px'><button id=pz5 type=button class=sec>Pause 5 min</button>"
@@ -3325,6 +3132,7 @@ static void handleRoot() {
          "<form method=post action=/sources>" + H +
          "<label>One HTTPS URL per line, up to 8 <small>(hosts or one-domain-per-line lists; they are merged into one blocklist. The server must allow cross-origin downloads: GitHub raw and jsDelivr do)</small>"
          "<textarea name=sources rows=5 spellcheck=false>" + esc(cfg.sources) + "</textarea></label>"
+         "<div id=sugg></div>"
          "<label>Automatic update <small>(runs while the dashboard is open)</small><select name=auto>" +
            optn(0, cfg.autoDays, "Off") + optn(1, cfg.autoDays, "Daily") + optn(3, cfg.autoDays, "Every 3 days") + optn(7, cfg.autoDays, "Weekly") +
          "</select></label><button>Save sources</button></form>"
@@ -3408,8 +3216,8 @@ static void handleRoot() {
        "<label>Channel 1-13 <small>(follows the upstream channel while connected)</small><input type=number name=ap_chan min=1 max=13 value=" + String(cfg.apChannel) + "></label>"
        "<label>Country code <small>(01 = world safe, or e.g. NL, DE, US)</small><input name=country maxlength=2 value='" + esc(cfg.country) + "'></label>"
        "<label>PHY mode<select name=wifi_proto>" + optn(0, cfg.wifiProtocol, "802.11 b/g (slow, old devices)") + optn(1, cfg.wifiProtocol, "802.11 b/g/n, 20 MHz") +
-         optn(2, cfg.wifiProtocol, "802.11 b/g/n, 40 MHz") + optn(3, cfg.wifiProtocol, "802.11 g/n, 20 MHz, no 11b (fast, stable)") +
-         optn(4, cfg.wifiProtocol, "802.11 g/n, 40 MHz, no 11b (fastest)") + "</select></label>"
+         optn(2, cfg.wifiProtocol, "802.11 b/g/n, 40 MHz (often unstable)") + optn(3, cfg.wifiProtocol, "802.11 g/n, 20 MHz, no 11b (recommended)") +
+         optn(4, cfg.wifiProtocol, "802.11 g/n, 40 MHz, no 11b (often unstable)") + "</select><small>20 MHz is the best choice in most homes. 40 MHz needs a strong signal and quiet air; it can cause disconnects and lower speed.</small></label>"
        "<label>Transmit power<select name=tx_power>" + optn(8, cfg.txPower, "Minimum (~2 dBm)") + optn(20, cfg.txPower, "Low (~5 dBm)") +
          optn(44, cfg.txPower, "Medium (~11 dBm)") + optn(60, cfg.txPower, "High (~15 dBm)") + optn(78, cfg.txPower, "Maximum (~19.5 dBm)") + "</select></label>"
        "<label>Max clients (1-16) <small>the Wi-Fi chip itself allows at most " + String(ESP_WIFI_MAX_CONN_NUM) + " at the same time</small><input type=number name=max_cli min=1 max=16 value=" + String(cfg.maxCli) + "></label>"
@@ -3499,7 +3307,6 @@ static void handleLogin() {
     int k = ltFind(cip, false);
     if (k >= 0) { ltr[k].fails = 0; ltr[k].lockUntil = 0; }
     sid = randHex(16); csrf = randHex(16); sessLast = millis(); sessIp = cip;
-    bootCredText = "";                                 // the first login has happened: stop repeating the credentials
     secHeaders();
     server.sendHeader("Set-Cookie", "sid=" + sid + "; Path=/; HttpOnly; SameSite=Strict; Max-Age=600");
     server.sendHeader("Location", "/");
@@ -3514,6 +3321,93 @@ static void handleLogin() {
     }
     redirect("/");
   }
+}
+
+
+// ------------------------------------------------------------------ first-start setup (captive portal)
+static bool setupConfirmed() { return (int32_t)(setupOkUntil - millis()) > 0 && setupOkUntil != 0; }
+
+static void setupButtonPress() {                       // short BOOT press while in setup mode
+  if (setupClosed) { ESP.restart(); return; }          // window had expired: start the portal again
+  setupOkUntil = millis() + 300000UL;                  // the form is accepted for 5 minutes
+  if ((int32_t)(setupUntil - setupOkUntil) < 0) setupUntil = setupOkUntil;
+  logMsg("Setup: BOOT button pressed, the setup form is unlocked");
+}
+
+static void setupTick() {                              // called from maintenance(): close the portal when nobody finished the setup
+  if (!setupMode || setupClosed) return;
+  if ((int32_t)(millis() - setupUntil) > 0) {
+    setupClosed = true; setupOkUntil = 0;
+    WiFi.softAPdisconnect(true);
+    logMsg("Setup window expired: Wi-Fi is off. Press BOOT once to start the setup again.");
+    sPrintln("Setup window expired. Press the BOOT button once to start the setup again.");
+  }
+}
+
+static bool setupAscii(const String& v, size_t mn, size_t mx) {   // printable ASCII only (what WPA allows)
+  if (v.length() < mn || v.length() > mx) return false;
+  for (size_t i = 0; i < v.length(); i++) { uint8_t c = (uint8_t)v[i]; if (c < 0x20 || c > 0x7E) return false; }
+  return true;
+}
+
+static void setupPage() {                              // gate() has already set the nonce and checked that the client is on the AP
+  if (!setupTok.length()) setupTok = randHex(16);      // created here, after Wi-Fi is up, so esp_random() is a true random source
+  const bool ok = setupConfirmed();
+  String b = F("<div class=wrap style='max-width:440px;padding-top:6vh'><div class=card><div style='text-align:center'>"
+               "<img src=/logo.svg width=60 height=60 alt='' style='display:block;margin:0 auto 6px'><h1>Gatekeeper S3</h1>"
+               "<p class=sm>First-time setup</p></div>"
+               "<p id=hint class=wn>Step 1: press the <b>BOOT</b> button on the board once. This proves you are next to it.</p>"
+               "<form method=post action=/setup/save><input type=hidden name=tok value='");
+  b += setupTok;
+  b += F("'><fieldset id=fs style='border:0;padding:0;margin:0'");
+  if (!ok) b += F(" disabled");
+  b += F("><label>Wi-Fi name for your network<input name=ssid maxlength=32 required autocomplete=off value='Gatekeeper'></label>"
+         "<label>Wi-Fi password (12 to 63 characters)<input type=password name=pass minlength=12 maxlength=63 required autocomplete=new-password></label>"
+         "<p class=sm>This password also opens the admin page. You can change it later in Settings.</p>"
+         "<button class=wide>Save and start the router</button></fieldset></form>"
+         "<p class=sm>While you set this up the network is open. Do it quickly and only at home.</p></div></div>");
+  b += "<script nonce=\"" + curNonce + "\">";
+  b += F("var h=document.getElementById('hint'),f=document.getElementById('fs');"
+         "function poll(){fetch('/api/setup',{cache:'no-store'}).then(function(r){return r.text()}).then(function(t){"
+         "if(t==='1'){f.disabled=false;h.className='ok';h.innerHTML='Step 2: choose a name and a password.';}"
+         "else{f.disabled=true;h.className='wn';h.innerHTML='Step 1: press the <b>BOOT</b> button on the board once. This proves you are next to it.';}"
+         "}).catch(function(){});}poll();setInterval(poll,1500);");
+  b += "</script>";
+  page(200, b);
+}
+
+static void handleSetupState() {                       // polled by the setup page: has the BOOT button been pressed?
+  if (!fromAp()) { server.send(403, "text/plain", "Forbidden"); return; }
+  secHeaders();
+  server.send(200, "text/plain", (setupMode && setupConfirmed()) ? "1" : "0");
+}
+
+static void handleSetupSave() {
+  if (!fromAp()) { server.send(403, "text/plain", "Forbidden"); return; }
+  curNonce = randHex(8);
+  if (!setupMode) { redirect("/"); return; }
+  auto fail = [](const char* msg) {
+    if (setupBad < 255) setupBad++;
+    page(400, String("<div class=wrap style='max-width:440px;padding-top:6vh'><div class=card><p class=w>") + msg + "</p><a href=/>Back</a></div></div>");
+  };
+  if (setupBad >= 10) { fail("Too many failed attempts. Restart the board to try again."); return; }
+  if (!setupConfirmed()) { fail("Press the BOOT button on the board first, then try again."); return; }
+  if (!setupTok.length() || !ctEq(server.arg("tok"), setupTok)) { fail("This page has expired. Go back and reload it."); return; }
+  String ssid = server.arg("ssid"), pass = server.arg("pass");
+  if (!setupAscii(ssid, 1, 32) || ssid[0] == ' ' || ssid[ssid.length() - 1] == ' ') { fail("The Wi-Fi name must be 1 to 32 plain characters."); return; }
+  if (ssid.startsWith("Gatekeeper-Setup")) { fail("Please choose a different Wi-Fi name."); return; }
+  if (!setupAscii(pass, 12, 63)) { fail("The password must be 12 to 63 plain characters."); return; }
+
+  cfg.apSsid = ssid; cfg.apPass = pass;
+  cfg.salt = randHex(16); cfg.hash = kdf(cfg.salt, pass);
+  setupTok = ""; setupMode = false; setupOkUntil = 0;
+  saveCfg();
+  logMsg("Setup finished: router configured, restarting");
+  page(200, String("<div class=wrap style='max-width:440px;padding-top:6vh'><div class=card><p class=ok>Done. The router restarts now.</p>"
+                   "<p>Join the Wi-Fi network <b>") + esc(ssid) + "</b> with the password you just chose, then open <b>http://192.168." + String(cfg.apOct) +
+       ".1/</b> (or gatekeeper.local) and log in with the same password.</p>"
+       "<p class=sm>Tip: set your home Wi-Fi as upstream under Settings to get online.</p></div></div>");
+  rebootAt = millis() + 1200;
 }
 
 static bool validTz(const String& t) {                                 // POSIX TZ string, e.g. CET-1CEST,M3.5.0,M10.5.0/3
@@ -3574,8 +3468,8 @@ static void handleSave() {
   cfg.tz = newTz;
   saveCfg();
   page(200, "<div class=wrap><div class=card><p class=ok>Saved. Rebooting...</p>"
-            "<p class=sm>Reconnect to the Wi-Fi, then open http://192.168." + String(oct) + ".1/</p></div></div>");
-  rebootAt = millis() + 1500;
+            "<p class=sm>Reconnect to the Wi-Fi, then open http://192.168." + String(oct) + ".1/. This page returns by itself.</p></div></div>" + backScript());
+  rebootAt = millis() + 700;
 }
 
 static void handlePassword() {
@@ -3588,7 +3482,6 @@ static void handlePassword() {
   }
   cfg.salt = randHex(16); cfg.hash = kdf(cfg.salt, n);
   prefs.putString("salt", cfg.salt); prefs.putString("hash", cfg.hash);
-  bootCredText = "";
   sid = ""; csrf = "";
   logMsg("Admin password changed");
   page(200, "<div class=wrap><div class=card><p class=ok>Password changed.</p><a href=/>Log in again</a></div></div>");
@@ -3628,17 +3521,19 @@ static void handleScanResult() {
   server.send(200, "application/json", j);
 }
 
-static uint8_t speedBuf[2920];                        // 2 x TCP MSS
+static const size_t SPEED_N = 2920;                  // 2 x TCP MSS
+static uint8_t* speedBuf = nullptr;                  // random bytes, in PSRAM
 static void handleSpeed() {
   if (!fromAp()) { server.send(403, "text/plain", "Forbidden"); return; }
   if (!authed(false)) { server.send(401, "text/plain", "Unauthorized"); return; }
+  if (!speedBuf) { server.send(503, "text/plain", "Not enough memory"); return; }
   const size_t TOTAL = 3UL * 1024 * 1024;
   server.sendHeader("Cache-Control", "no-store");
   server.setContentLength(TOTAL);
   server.send(200, "application/octet-stream", "");
   size_t sent = 0; uint32_t t0 = millis();
   while (sent < TOTAL && server.client().connected() && millis() - t0 < 30000) {
-    size_t nn = min(sizeof(speedBuf), TOTAL - sent);
+    size_t nn = min(SPEED_N, TOTAL - sent);
     server.sendContent((const char*)speedBuf, nn);
     sent += nn;
   }
@@ -3676,7 +3571,7 @@ static void otaDone() {
     return;
   }
   logMsg("Firmware update OK, rebooting");
-  page(200, "<div class=wrap><div class=card><p class=ok>Firmware flashed. Rebooting...</p><p class=sm>Reconnect in about 20 seconds.</p></div></div>");
+  page(200, "<div class=wrap><div class=card><p class=ok>Firmware flashed. Rebooting...</p><p class=sm>This page returns by itself, usually within 20 seconds.</p></div></div>" + backScript());
   rebootAt = millis() + 1500;
 }
 
@@ -3693,7 +3588,7 @@ static void blJson(const String& extra) {
 static void handleBlBegin() {
   if (!blApiGate()) return;
   if (blSaving) { server.send(409, "application/json", "{\"ok\":0,\"err\":\"still saving the previous list to flash, try again in a minute\"}"); return; }
-  if (!blBegin()) { server.send(500, "application/json", "{\"ok\":0,\"err\":\"not enough memory\"}"); return; }
+  if (!blBegin()) { server.send(500, "application/json", String("{\"ok\":0,\"err\":\"") + jsonEsc(blWhy) + "\"}"); return; }
   blJson("");
 }
 static void handleBlChunk() {
@@ -3701,7 +3596,13 @@ static void handleBlChunk() {
   if (!blLoading) { server.send(409, "application/json", "{\"ok\":0}"); return; }
   const String& body = server.arg("plain");
   if (body.length() > 48000) { server.send(413, "application/json", "{\"ok\":0,\"err\":\"chunk too large\"}"); return; }
-  if (ESP.getFreeHeap() < 20000 || (psramFound() && ESP.getFreePsram() < 262144)) { server.send(503, "application/json", "{\"ok\":0,\"err\":\"low memory\"}"); return; }
+  if (ESP.getFreeHeap() < 12000 || (psramFound() && ESP.getFreePsram() < 131072)) {   // the page waits a moment and sends this piece again
+    static uint32_t lastNote = 0;
+    if (millis() - lastNote > 5000) { lastNote = millis(); logMsg("Upload paused, little memory left: " + memNote()); }
+    blLastChunk = millis();
+    server.send(503, "application/json", String("{\"ok\":0,\"err\":\"not enough memory for the upload: ") + memNote() + "\"}");
+    return;
+  }
   blParseChunk(body.c_str(), body.length());
   blLastChunk = millis();
   static uint32_t nChunks = 0;
@@ -4338,7 +4239,7 @@ static void handleVpn() {
   cfg.vpn = en; cfg.vpnKey = finalKey; cfg.vpnPeerKey = pub; cfg.vpnEndpoint = ep;
   cfg.vpnPort = (uint16_t)(port > 0 && port < 65536 ? port : 51820); cfg.vpnIp = ip.length() ? ip : String("10.0.0.2");
   saveCfg();
-  page(200, "<div class=wrap><div class=card><p class=ok>VPN settings saved. Rebooting...</p></div></div>");
+  page(200, "<div class=wrap><div class=card><p class=ok>VPN settings saved. Rebooting...</p></div></div>" + backScript());
   rebootAt = millis() + 1500;
 #else
   page(400, "<div class=wrap><div class=card><p class=w>VPN support is not compiled in.</p></div></div>");
@@ -4346,7 +4247,7 @@ static void handleVpn() {
 }
 
 static void handleLogout()  { if (!gate()) return; if (authed() && csrfOk()) { sid = ""; csrf = ""; } redirect("/"); }
-static void handleReboot()  { if (!gate()) return; if (authed() && csrfOk()) { page(200, "<div class=wrap><div class=card><p>Rebooting...</p></div></div>"); rebootAt = millis() + 800; } else redirect("/"); }
+static void handleReboot()  { if (!gate()) return; if (authed() && csrfOk()) { page(200, "<div class=wrap><div class=card><p>Rebooting...</p></div></div>" + backScript()); rebootAt = millis() + 800; } else redirect("/"); }
 static void handleFactory() { if (!gate()) return; if (authed() && csrfOk()) { page(200, "<div class=wrap><div class=card><p>Resetting...</p></div></div>"); delay(300); factoryReset(); } else redirect("/"); }
 
 // ------------------------------------------------------------------ main
@@ -4361,7 +4262,7 @@ static void webTask(void*) {
   for (;;) {
     server.handleClient();
     maintenance();
-    vTaskDelay(pdMS_TO_TICKS(2));
+    vTaskDelay(pdMS_TO_TICKS(5));                      // polling faster only burns CPU time
   }
 }
 
@@ -4404,20 +4305,24 @@ void setup() {
   leasesLoad();
 
   setCpuFrequencyMhz(240);                             // full speed for NAT forwarding
-  esp_fill_random(speedBuf, sizeof(speedBuf));        // incompressible payload for the speed test
-  cpuMeterStart();                                     // per-core CPU load graphs (also a 0.5 s calibration pause)
+  speedBuf = (uint8_t*)blAlloc(SPEED_N);
+  if (speedBuf) esp_fill_random(speedBuf, SPEED_N);    // incompressible payload for the speed test
   WiFi.persistent(false);
   WiFi.setAutoReconnect(false);                        // reconnects are handled below with backoff
   WiFi.onEvent(onWiFiEvent);
+#if defined(CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER)
+  WiFi.useStaticBuffers(true);                         // tuned build: use the buffer counts of its sdkconfig. Arduino otherwise forces 4 RX / 32 TX buffers
+#endif
   WiFi.mode(WIFI_AP_STA);
   esp_wifi_set_country_code(cfg.country.c_str(), true);
-  sPrintln("\nGatekeeper S3 v19");
-  sPrintln("Serial commands: help, wifi, newpass");
+  sPrintln("\nGatekeeper S3 v" GK_VERSION);
+  sPrintln("Serial commands: help, status, wifi, newpass");
   if (cfg.mdns && MDNS.begin("gatekeeper")) logMsg("mDNS name: gatekeeper.local");
 
   startAp();
   adblockInit();                                       // DNS must listen before DHCP starts handing it out
   applyPerformanceTunings();
+  if (setupMode) enableNatAndDns();                    // setup: DHCP hands out this router as DNS so the portal opens by itself
   startSta();
   installHooks();
 
@@ -4428,6 +4333,8 @@ void setup() {
   server.on("/", HTTP_GET, handleRoot);
   server.on("/api/stats", HTTP_GET, handleStats);
   server.on("/login", HTTP_POST, handleLogin);
+  server.on("/setup/save", HTTP_POST, handleSetupSave);
+  server.on("/api/setup", HTTP_GET, handleSetupState);
   server.on("/save", HTTP_POST, handleSave);
   server.on("/password", HTTP_POST, handlePassword);
   server.on("/scan", HTTP_POST, handleScanStart);
@@ -4464,7 +4371,15 @@ void setup() {
   server.on("/logout", HTTP_POST, handleLogout);
   server.on("/reboot", HTTP_POST, handleReboot);
   server.on("/factory", HTTP_POST, handleFactory);
-  server.onNotFound([]() { server.send(404, "text/plain", "Not found"); });
+  server.onNotFound([]() {
+    if (setupMode) {                                               // captive-portal probes (generate_204, hotspot-detect, connecttest ...)
+      server.sendHeader("Location", String("http://") + apIp().toString() + "/");
+      server.sendHeader("Cache-Control", "no-store");
+      server.send(302, "text/plain", "");
+      return;
+    }
+    server.send(404, "text/plain", "Not found");
+  });
   server.begin();
   logMsg("Config page ready at http://" + apIp().toString() + "/ (AP side only)");
   xTaskCreatePinnedToCore(webTask, "web", 16384, NULL, 2, NULL, WEB_TASK_CORE);   // only after the routes exist
@@ -4518,7 +4433,8 @@ static void vpnTick() {                                                // starts
   NETIF_FOREACH(it) { if (it->name[0] == 'w' && it->name[1] == 'g') wgn = it; }
   if (!wgn) { vpnStatus = "no tunnel interface found: clients stay offline"; logMsg("VPN: tunnel interface not found; clients stay offline"); return; }
   wgn->mtu = 1420;                                                     // leave room for the WireGuard overhead
-  if (netif_default != wgn) netif_set_default(wgn);                    // all routed traffic, including DNS lookups, goes through the tunnel
+  vpnNif = wgn;
+  LOCK_TCPIP_CORE(); netif_set_default(wgn); UNLOCK_TCPIP_CORE();       // all routed traffic, including DNS lookups, goes through the tunnel
   vpnUp = true; vpnStatus = "tunnel up (full tunnel)";
   logMsg("VPN: tunnel up, sharing the connection now");
   enableNatAndDns();
@@ -4529,10 +4445,6 @@ static void vpnTick() {                                                // starts
 // Serial console (115200 baud, line ending Newline). Physical access to the USB port is the recovery path.
 static void serialCli() {
   static String line;
-  if (bootCredText.length()) {
-    if ((int32_t)(millis() - bootCredUntil) > 0) bootCredText = "";
-    else if (millis() - bootCredLast > 10000UL) { bootCredLast = millis(); sPrint(bootCredText); }
-  }
   int ch;
   while ((ch = sRead()) >= 0) {
     char c = (char)ch;
@@ -4540,23 +4452,28 @@ static void serialCli() {
     line.trim(); line.toLowerCase();
     if (!line.length()) continue;
     String cmd = line; line = "";
-    if (cmd == "help") sPrintln("Serial commands:\n  wifi     show the Wi-Fi name, Wi-Fi password and admin page address\n  newpass  set a NEW admin password and show it (use this when you lost it)\n  help     this text");
-    else if (cmd == "wifi") sPrintf("Wi-Fi SSID     : %s\nWi-Fi password: %s\nAdmin page     : http://192.168.%u.1/\n", cfg.apSsid.c_str(), cfg.apPass.c_str(), cfg.apOct);
+    if (cmd == "help") sPrintln("Serial commands:\n  status   version, signal and memory\n  wifi     show the Wi-Fi name, Wi-Fi password and admin page address\n  newpass  set a NEW admin password and show it (use this when you lost it)\n  help     this text");
+    else if (cmd == "wifi") { if (setupMode) sPrintf("Setup mode: join the open network %s, press BOOT once and open http://192.168.%u.1/\n", cfg.apSsid.c_str(), cfg.apOct);
+                             else sPrintf("Wi-Fi SSID     : %s\nWi-Fi password: %s\nAdmin page     : http://192.168.%u.1/\n", cfg.apSsid.c_str(), cfg.apPass.c_str(), cfg.apOct); }
     else if (cmd == "newpass") {
       String pw = randPw(14);
       cfg.salt = randHex(16); cfg.hash = kdf(cfg.salt, pw);
       prefs.putString("salt", cfg.salt); prefs.putString("hash", cfg.hash);
-      bootCredText = ""; sid = ""; csrf = "";
+      sid = ""; csrf = "";
       sPrintf("New admin password: %s\n", pw.c_str());
       logMsg("Admin password reset from the Serial console");
+    } else if (cmd == "status") {
+      sPrintf("Version %s\nUpstream %s, signal %d dBm\nMemory %u KB free, lowest under load %u KB, packets dropped to protect it %u\n", GK_VERSION, staUp ? "up" : "down", (int)WiFi.RSSI(), (unsigned)(ESP.getFreeHeap() / 1024), (unsigned)((ramLow == 0xFFFFFFFF ? ESP.getFreeHeap() : ramLow) / 1024), (unsigned)ramDrops);
     } else sPrintln("Unknown command. Type help");
   }
 }
 
 static void maintenance() {
   serialCli();
+  setupTick();
   vpnTick();
-  if (rebootAt && millis() > rebootAt) { saveTotals(); if (cfg.adblock && cacheNew) cacheSave(); if (leaseDirty) leasesSave(); delay(50); ESP.restart(); }
+  vpnKeepRoute();
+  if (rebootAt && millis() > rebootAt && (!(blSaving || blSavePending) || millis() - rebootAt > 180000UL)) { saveTotals(); if (cfg.adblock && cacheNew) cacheSave(); if (leaseDirty) leasesSave(); delay(50); ESP.restart(); }
   if (reconnectAt && millis() > reconnectAt) { reconnectAt = 0; if (staSwitch) { staSwitch = false; startSta(); } else esp_wifi_connect(); }
   static uint32_t lastSch = 0;                                                  // schedule blocking: enforce the windows
   if (schN && millis() - lastSch > 30000UL) { lastSch = millis(); kickDisallowed(); }
@@ -4581,6 +4498,7 @@ static void maintenance() {
   if (digitalRead(RESET_PIN) == LOW) {
     if (!btn) btn = millis(); else if (millis() - btn > 5000) factoryReset();
   } else {
+    if (btn && setupMode && millis() - btn >= 60 && millis() - btn < 2000) setupButtonPress();
     if (btn && millis() - btn > 2000 && millis() - btn <= 5000 && cfg.macMode) {
       cfg.macMode = 0; prefs.putUChar("macMode", 0);
       logMsg("MAC filter switched off with the BOOT button");
@@ -4590,5 +4508,5 @@ static void maintenance() {
 }
 
 void loop() {
-  delay(1000);                                         // everything runs in webTask and the other tasks
+  vTaskDelete(NULL);                                   // everything runs in webTask and the other tasks: give the 8 KB stack of this one back
 }

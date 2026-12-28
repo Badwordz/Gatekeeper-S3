@@ -1,6 +1,6 @@
 {
   "name": "Gatekeeper S3",
-  "version": "ba79e26-n8r8-uart",
+  "version": "1.1",
   "new_install_prompt_erase": true,
   "builds": [
     {

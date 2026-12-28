@@ -52,8 +52,8 @@ footer{margin-top:40px;color:var(--mut);font-size:.88em;text-align:center}
 
 <div id="unsupported" class="warn">
   <b>This browser cannot flash devices.</b> The web flasher needs Web Serial, which is available in
-  desktop <b>Chrome, Edge and Opera</b>. Firefox, Safari and phones are not supported. Alternatively, build the sketch
-  yourself with the Arduino IDE, see the <a href="https://github.com/Badwordz/Gatekeeper-S3#setup">setup guide</a>.
+  desktop <b>Chrome, Edge and Opera</b>. Firefox, Safari and phones are not supported. Alternatively, build it
+  yourself, see the <a href="https://github.com/Badwordz/Gatekeeper-S3#build-it-yourself">build guide</a>.
 </div>
 
 <h2><span class="n">1</span> Choose your board</h2>
@@ -72,10 +72,10 @@ footer{margin-top:40px;color:var(--mut);font-size:.88em;text-align:center}
       <option value="uart">UART / serial port (CH340, CH343, CP210x)</option>
       <option value="usb">Native USB port (labelled USB, D+/D-)</option>
     </select>
-    <p class="hint">Decides where the Serial output appears, so you can read the first-boot passwords. On a DevKitC-1 the port marked <i>UART</i> is the first option, the one marked <i>USB</i> is the second.</p>
+    <p class="hint">Decides where the serial messages appear. You only need those to recover a lost password. On a DevKitC-1 the port marked <i>UART</i> is the first option, the one marked <i>USB</i> is the second.</p>
   </div>
 </div>
-<p class="hint">Needs <b>OPI PSRAM</b> (N8R8 and N16R8 modules). Boards with quad PSRAM (R2) or no PSRAM need a self-built version, see the README.</p>
+<p class="hint">Needs <b>OPI PSRAM</b> (N8R8 and N16R8 modules). Boards with quad PSRAM (R2) or no PSRAM are not supported by these images. Module with an antenna connector (WROOM-1U)? Connect the antenna first.</p>
 
 <h2><span class="n">2</span> Flash</h2>
 <div class="card flash">
@@ -85,28 +85,29 @@ footer{margin-top:40px;color:var(--mut);font-size:.88em;text-align:center}
     <span slot="not-allowed" class="mut">The flasher needs HTTPS (or localhost).</span>
   </esp-web-install-button>
   <p class="hint" id="selected">Selected build: <code id="buildname">n16r8-uart</code></p>
-  <p class="hint">Tick <b>Erase device</b> in the dialog for a clean first install. This deletes everything on the board, including saved settings and blocklist.</p>
+  <p class="hint">Tick <b>Erase device</b> in the dialog. This deletes everything on the board, including saved settings and blocklists. Already running Gatekeeper? Upload the <code>-ota.bin</code> file under <i>Settings → Firmware update (OTA)</i> on the dashboard instead, that keeps your settings.</p>
 </div>
 
 <h2><span class="n">3</span> First start</h2>
 <div class="card">
   <ol>
-    <li>After flashing, press <b>Logs &amp; Console</b> in the dialog and reset the board. The router prints its <b>Wi-Fi name</b>, <b>Wi-Fi password</b> and <b>admin password</b>. They repeat every 10 seconds for 10 minutes, or until the first login.</li>
-    <li>Join the new network (<code>Gatekeeper-xxxx</code>) and open <a href="http://gatekeeper.local">http://gatekeeper.local</a> or <code>http://192.168.4.1</code>.</li>
-    <li>Log in, set your upstream Wi-Fi under <i>Settings</i> and save. The router reboots and connects.</li>
-    <li>Optional: switch on the ad blocker and load a blocklist under <i>Security</i>.</li>
+    <li>Join the open Wi-Fi network <b>Gatekeeper-Setup-xxxx</b> with your phone or laptop. The setup page opens by itself; otherwise go to <code>http://192.168.4.1</code>.</li>
+    <li>Press the <b>BOOT</b> button on the board once. The LED turns green and the form unlocks.</li>
+    <li>Choose a Wi-Fi name and a password of at least 12 characters. The password also opens the dashboard.</li>
+    <li>Join your new network, open <a href="http://gatekeeper.local">http://gatekeeper.local</a> and log in. Pick your home Wi-Fi under <i>Settings</i> and save.</li>
+    <li>Optional: switch on the ad blocker, tap the blocklists you want under <i>Security</i> and press <i>Update all lists now</i>.</li>
   </ol>
-  <p class="hint">Lost the password? Open the serial console and type <code>newpass</code>, or <code>wifi</code> to show the Wi-Fi details again. Hold <kbd>BOOT</kbd> for 5 seconds while running to factory reset.</p>
+  <p class="hint">Lost the password? Open the serial console and type <code>newpass</code>. Hold <kbd>BOOT</kbd> for 5 seconds while running to factory reset.</p>
 </div>
 
 <h2>Builds</h2>
 <div class="card">
-  <p class="mut" style="margin-top:0">All builds come from the same unmodified sketch, <code>esp32s3_secure_router.ino</code> at commit <code>ba79e26</code>, compiled with arduino-esp32 core <b>3.3.12</b>. Verify a download with <code>sha256sum</code>.</p>
+  <p class="mut" style="margin-top:0">Version <b>1.1</b>, built from the sketch and <code>platformio.ini</code> in the repository with arduino-esp32 <b>3.3.8</b> (ESP-IDF 5.5.4). Verify a download with <code>sha256sum</code>.</p>
   <table>
-    <thead><tr><th>Build</th><th>Flash</th><th>Partitions</th><th>USB CDC on boot</th><th>SHA-256 (first 16)</th></tr></thead>
+    <thead><tr><th>New board</th><th>Update</th><th>Flash</th><th>Partitions</th><th>USB CDC on boot</th><th>SHA-256 (first 16)</th></tr></thead>
     <tbody id="builds"></tbody>
   </table>
-  <p class="hint">Common settings: ESP32S3 Dev Module, OPI PSRAM, QIO 80 MHz flash. Complete checksums are in <a href="firmware/SHA256SUMS">firmware/SHA256SUMS</a>.</p>
+  <p class="hint">Complete checksums are in <a href="firmware/SHA256SUMS">firmware/SHA256SUMS</a>.</p>
 </div>
 
 <footer>
@@ -132,10 +133,11 @@ footer{margin-top:40px;color:var(--mut);font-size:.88em;text-align:center}
     var tb=document.getElementById('builds');
     list.forEach(function(x){
       var tr=document.createElement('tr');
-      [x.name,x.flash,x.partitions,x.cdc,x.sha256.slice(0,16)].forEach(function(t,i){
+      [x.name,'ota',x.flash,x.partitions,x.cdc,x.sha256.slice(0,16)].forEach(function(t,i){
         var td=document.createElement('td');
         if(i===0){var a=document.createElement('a');a.href='firmware/'+x.name+'.bin';a.textContent=x.name+'.bin';td.appendChild(a);}
-        else if(i===4){var c=document.createElement('code');c.textContent=t;td.appendChild(c);}
+        else if(i===1){var o=document.createElement('a');o.href='firmware/'+x.name+'-ota.bin';o.textContent='-ota.bin';td.appendChild(o);}
+        else if(i===5){var c=document.createElement('code');c.textContent=t;td.appendChild(c);}
         else td.textContent=t;
         tr.appendChild(td);
       });
